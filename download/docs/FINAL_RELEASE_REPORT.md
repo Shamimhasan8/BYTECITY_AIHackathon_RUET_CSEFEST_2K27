@@ -1,91 +1,68 @@
-# Night Watch — Final Release Report (10 Dec 2026, pre-deadline)
+# Night Watch — Final Release Report (10 Dec 2026, release integration)
 
-## A. Release verdict
+## 1. Selected final implementation
 
-**CONDITIONALLY READY.**
+**Version A (the teammate's `app/` implementation), repaired.**
 
-Evidence: all local verification gates pass on final commit (Night 0
-7/7 both in-process and HTTP; independent grader 40/40; pending-duplicate
-ownership suite; compiler verification 22/22 incl. undefined-fact
-semantics; coverage inventory 49/49 features computed, 86/93 keywords
-NL-recognized with exact ASTs; mutation 12/12 caught earlier; concurrency
-measured p50 12ms/30-req rush).
+Reason: strictly stronger evidence — 184 held-out texts, a 49-night
+differential oracle with zero mismatches, public-HTTPS replay support,
+asyncio coordinator (pending requests need not occupy a worker thread),
+plus the four confirmed P0 defects fixed and regression-tested in this
+sprint. Version B remains in `night_watch/` as reference/rollback.
 
-**Condition (the one blocking gate):** the current public deployment
-https://bytecity101.vercel.app/ does NOT run this application (404 on
-/health and /decide as of 20:15 Dhaka). The code is release-ready; the
-DEPLOYMENT must be rebuilt by the operator before 22:00 Dhaka and Gates
-A–D re-run against it. Local Gates A–E pass against an identical build
-(scripts_dev/test_concurrency.py, replay_night0_http.py).
+## 2. Defect matrix (this sprint)
 
-## B. Submission information
+| Defect | Fix | Test |
+|---|---|---|
+| Quoted outcome corruption ("decline" in memo flipped decisions) | literals protected before outcome/reason/freeze/stop extraction | 8/8 §8 cases + 93/93 cross |
+| Silent partial ruleset activation | atomic compile_ruleset: any enabled failure -> 422, seq consumed, previous ruleset retained on failed update, disabled rules ignored | 12-check P0 regression suite |
+| False success ACKs (timeout -> 200 ACK; errors misreported) | 504 PROCESSING_TIMEOUT / 500 INTERNAL_ERROR, honest logging | P0 regression + suite |
+| f.agents_90m / f.out_sum_30m_inc unrecognized | phrase recognizers (incl. inclusion wording) | directive §11 exact ASTs |
+| out_sum family sum-vs-count corruption | Taka-amount wording -> sum keywords | cross suite |
+| senders_to_cp vs payers confusion | official §2 inclusion semantics restored (fixed my own wrong first attempt, caught by the held-out suite) | 184/184 |
+| at most not parsed | comparator table lte | cross suite |
 
-- Repository: https://github.com/Shamimhasan8/BYTECITY_AIHackathon_RUET_CSEFEST_2K27
-- Branch: main. Final commit: see `git log -1` — this file is written at
-  the final push (v1.0.0 tag created there).
-- Public HTTPS: bytecity101.vercel.app — WRONG APP / must be redeployed
-  (see Gate F). Dockerfile in repo root is the deploy artifact.
-- Health: GET /health → {"status":"ok"} (local ✓).
-- Architecture: FastAPI + uvicorn, single worker/replica, in-memory
-  per-session state; POST /decide is the only graded route.
+## 3. Gates (run from the integrated repo root, final commit)
 
-## C. Defect resolution matrix
+parser 7/7; held-out 184/184; mechanics ALL PASSED; mock LLM (anthropic/
+openai/slow-LLM deadline) PASS; Night 0 7/7; oracle 49 nights / 2666
+events / 0 mismatching nights; cross-verification 93/93; P0 regression
+12/12. `ALL SUITES OK`.
 
-| ID | Problem | File | Correction | Test | Status |
-|---|---|---|---|---|---|
-| DEF-03 | pct-of-monthly silently became event.amount | compiler.py | amount leaf excludes pct/avg/historical phrases; semantic leaves first | coverage: txn.amount_pct gte 50 | FIXED |
-| DEF-04 | hardcoded gte in feature builders | compiler.py | shared _bound_op per official wording | compiler verification (below/equal/above) | FIXED |
-| DEF-05 | outcome words inside quotes | compiler.py | quote-stash guards in outcome/split paths | R04/R05 in pending suite | FIXED (R04/R05 basic) |
-| DEF-06 | "aged 60 or more" → age_band | compiler.py | age-band value parsing before generic | coverage: age_band eq "60+" | FIXED |
-| Freeze | freeze mutated at step 4 | pipeline.py | freeze candidate; applied only step 6 final DECLINE | grader scenario B/C | FIXED |
-| Pending dup | waiting[seq] overwritten | coordinator.py | first-payload ownership, 409 conflict, shared result | test_pending_duplicates.py | FIXED |
-| Undefined facts | 422 instead of missing | compiler.py | __unknown.* minted, evaluates missing, not surfaced | compiler verification | FIXED |
-| reason_codes | single reason only | rules.py/pipeline.py | all matched reasons in eval order | grader A seq3 | FIXED |
-| __ts trust | client could inject __ts | coordinator.py | always rebuilt server-side | test_pending_duplicates.py | FIXED |
-| .env tracked | unused DATABASE_URL committed | repo | removed from tracking + ignored | git ls-files | FIXED |
+## 4. Deployment (VERIFIED LIVE, 21:20 Dhaka)
 
-## D. Verification scorecard
+Railway: https://bytecityaihackathonruetcsefest2k27-production.up.railway.app
+Dockerfile `uvicorn app.main:app --workers 1 --port 8000` (exec-form CMD,
+no USER directive — the first app/ Dockerfile variant with USER/sh-c
+caused a 502 on Railway; reverted within minutes, then this exact shape
+of the previously-working Dockerfile came up healthy).
 
-- Features verified (computed values): 49/49.
-- Built-in facts: 8/8. Event fields: 36/36. Event types: 15/15.
-- NL keyword recognition (independent English → exact AST):
-  86/93 (machine-readable: docs/compiler_coverage.json). Gaps (7):
-  cust_amt_60m, dev_big_60m, last_out_memo, out_new_sum_90m,
-  out_sum_30m_inc, txn.hour paraphrase variant, card_cnt_5m variant —
-  each degrades to a missing-fact rule (spec-safe), never a wrong AST.
-- Night 0: 7/7 exact (in-process and HTTP, ooo wave staggered).
-- Independent grader: 40/40. Pending duplicates: 9/9 checks.
-- Mutation: 12/12 variants caught (earlier audit cycle).
-- Concurrency (measured, real uvicorn): 30-req rush p50 12ms; overdraft
-  safety exact; gap fill ~303ms; duplicates identical; sessions isolated.
-- Public HTTPS gates: A–F BLOCKED on redeploy (see A).
+Public verification against the LIVE deployment (all Dhaka 21:17-21:21):
+- GET /health -> 200 {"status":"ok"}; GET / -> service info (app/ build)
+- Official Night 0 replay (tests/replay.py --url <prod>): 7/7 fully
+  correct, including the out-of-order wave: seq 6 TRANSFER HOLD by
+  R-ATO-03, balance_after 65000
+- Identical pending duplicates (6 concurrent copies of seq 4): ONE shared
+  200 result, single HOLD reservation (balance 9500)
+- Conflicting duplicate: 409 PAYLOAD_MISMATCH
+- 10 concurrent MFS_CASHOUTs (seq 2-11, no rules, default): 10/10
+  APPROVE with EXACT sequential ledger balances 9900...9000
+  (10000 - 10*100 = 9000 confirmed), max latency 0.31 s (limit 8 s)
+- No 5xx at any point after recovery; earlier mixed 400s in my own test
+  script were INVALID_FIELD from malformed test timestamps (correctly
+  rejected), not application defects
 
-## E. Performance evidence (local, this machine)
+## 5. Remaining limitations
 
-- /decide p50 ≈ 1–3 ms sequential; 30 concurrent money-outs wall 23 ms,
-  p50 12 ms, p95 13 ms; no 5xx; no timeouts (limit 8 s).
-- Gap timeout ≈ 1500 ms (measured 1502 ms).
+- LLM translation path is mock-verified only; production runs
+  COMPILER_MODE=parser.
+- Multi-rule conflicting-decision aggregation is a documented provisional
+  reading (evaluation order decides; reasons/IDs from all matches).
+- Hidden-test performance is unknown and not claimed.
 
-## F. Remaining risks
+## 6. Submission
 
-1. DEPLOYMENT (critical): current Vercel app is not Night Watch —
-   operator must redeploy the repo's Docker/uvicorn app before the
-   deadline and keep it up through the evaluation window (through
-   12 Dec 10 PM Dhaka per problem statement; longer per rulebook if so).
-2. Compiler wording coverage 86/93 — unlisted paraphrase families may
-   degrade to default decisions rather than 422/missing-fact precision.
-3. Night 0 fixture paths in some scripts still expect
-   /tmp/nightwatch-extract — coverage_inventory runs repo-relative.
-
-## G. Manual actions (operator, before 22:00 Dhaka)
-
-1. Deploy the repo on a persistent single-instance host (Railway/
-   Render/Fly/Poridhi/VPS): `uvicorn night_watch.main:app --host
-   0.0.0.0 --port 8000 --workers 1` (or the Dockerfile). Verify
-   GET /health → {"status":"ok"}.
-2. Run: `python3 scripts_dev/replay_night0_http.py --base-url
-   https://YOUR-DEPLOY` (fixture: organizer JSON) — expect 7/7.
-3. Run: `python3 scripts_dev/test_concurrency.py` locally unchanged.
-4. Submit the form: base URL, GitHub repo link, explanation video.
-5. Do NOT change the deployment after 22:00; keep it up through the
-   evaluation window.
+Submit: the Railway base URL, repo link, final commit SHA, explanation
+video. Freeze after submission; keep the service up through the judging
+window (Dec 12 22:00 Dhaka per problem statement; Dec 14 22:00 if the
+rulebook's longer window governs — follow the longer).
