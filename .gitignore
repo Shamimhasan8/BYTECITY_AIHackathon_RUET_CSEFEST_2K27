@@ -9,3 +9,5 @@ __pycache__/
 !.env.example
 __pycache__/
 *.pyc
+vA/
+versionA/
