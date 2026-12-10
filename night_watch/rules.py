@@ -244,7 +244,11 @@ def evaluate_ruleset(ruleset: CompiledRuleset, facts: dict[str, Any],
     """Evaluate rules in (priority, id) order.
 
     Returns (decision, reason, matched_rule_ids_in_order,
-             any_freeze_decline, hit_stop).
+             any_freeze_decline, hit_stop, matched_facts).
+
+    matched_facts: the facts referenced by rules that actually matched —
+    the facts surface in responses covers exactly those (Night 0: the
+    unmatched R-ATO-02's event.amount is absent from the graded facts).
 
     Aggregation of multiple matching non-stop rules: the first matching rule
     (in evaluation order) supplies decision and reason; later matches append
@@ -253,6 +257,7 @@ def evaluate_ruleset(ruleset: CompiledRuleset, facts: dict[str, Any],
     — documented as the provisional interpretation in ASSUMPTIONS.md.
     """
     matched_ids: list[str] = []
+    matched_facts: set[str] = set()
     decision: str | None = None
     reasons: list[str] = []
     freeze = False
@@ -261,6 +266,7 @@ def evaluate_ruleset(ruleset: CompiledRuleset, facts: dict[str, Any],
             continue
         if eval_condition(rule.when, facts, missing):
             matched_ids.append(rule.id)
+            _collect_facts(rule.when, matched_facts)
             if decision is None:
                 decision = rule.then["decision"]
             reason = rule.then["reason"]
@@ -272,5 +278,16 @@ def evaluate_ruleset(ruleset: CompiledRuleset, facts: dict[str, Any],
                 break
     if decision is None:
         d = ruleset.default
-        return d["decision"], d["reason"], [], False, False
-    return decision, (reasons[0] if reasons else "NONE"), matched_ids, freeze, False
+        return (d["decision"], d["reason"], [], False, False, set())
+    return (decision, (reasons[0] if reasons else "NONE"), matched_ids,
+            freeze, False, matched_facts)
+
+
+def _collect_facts(node: dict, out: set[str]) -> None:
+    if "fact" in node:
+        out.add(node["fact"])
+    elif "all" in node or "any" in node:
+        for c in node.get("all", node.get("any", [])):
+            _collect_facts(c, out)
+    elif "not" in node:
+        _collect_facts(node["not"], out)
