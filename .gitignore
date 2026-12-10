@@ -1,2 +1,6 @@
-skills/
-node_modules/
+.gh_token
+upload/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
