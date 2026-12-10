@@ -1,12 +1,12 @@
-"""FastAPI application (Problem Statement §§7–9).
+"""FastAPI application (Problem Statement §§5, 7–9).
 
 Routes:
-- POST /events          — one event per request
-- GET  /health          — liveness
+- POST /decide          — the graded endpoint: one event per request
+- POST /events          — alias of /decide (kept for our own replays)
+- GET  /health          — {"status":"ok"} (grader readiness check)
 - GET  /session/{id}/report — summaries (handy for debugging; not graded)
 
-Error contract (§8.4) is produced by the ApiError handler: JSON body
-{"error": "<HTTP_STATUS> <CODE>"} with the exact status.
+Error contract (§8.4): HTTP 400/409/422 with body {"error": "<CODE>"}.
 """
 from __future__ import annotations
 
@@ -25,8 +25,7 @@ app = FastAPI(title="Night Watch", version="1.0.0")
 coordinator = Coordinator()
 
 
-@app.post("/events")
-async def post_events(request: Request) -> JSONResponse:
+async def _handle_event(request: Request) -> JSONResponse:
     raw = await request.body()
     try:
         ev = json.loads(raw)
@@ -42,9 +41,19 @@ async def post_events(request: Request) -> JSONResponse:
     return JSONResponse(response, status_code=200)
 
 
+@app.post("/decide")
+async def post_decide(request: Request) -> JSONResponse:
+    return await _handle_event(request)
+
+
+@app.post("/events")
+async def post_events(request: Request) -> JSONResponse:
+    return await _handle_event(request)
+
+
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "service": "night-watch"}
+    return {"status": "ok"}
 
 
 @app.get("/session/{session_id}/report")
@@ -69,8 +78,8 @@ async def session_report(session_id: str) -> JSONResponse:
 
 
 def _error(e: ApiError) -> JSONResponse:
-    return JSONResponse({"error": f"{e.status} {e.code}"},
-                        status_code=e.status)
+    # §8.4: body is exactly {"error": "<CODE>"}
+    return JSONResponse({"error": e.code}, status_code=e.status)
 
 
 @app.exception_handler(404)

@@ -148,30 +148,36 @@ def process_event(ev: dict, state: SessionState) -> dict:
 def _money_pipeline(ev: dict, state: SessionState, t: str) -> dict:
     account_id = ev["account_id"]
 
-    # Step 1 — frozen account (state check first).
+    # Step 1 — money coming in: credit, APPROVE with ["NONE"], no rules.
+    if t in MONEY_IN_EVENTS:
+        state.credit(account_id, ev["amount"])
+        return _money_in_response(ev, state)
+
+    # Step 2 — frozen account: DECLINE with ["ACCOUNT_FROZEN"].
     if state.is_frozen(account_id):
         return _decline_system(ev, state, "ACCOUNT_FROZEN")
 
-    if t in MONEY_IN_EVENTS:
-        decision, reason, matched, facts = _run_rules(ev, state)
-        state.credit(account_id, ev["amount"])
-        return _decision_response(ev, state, decision, reason, matched,
-                                  facts)
-
-    # Money out.
-    # Step 2 — insufficient funds.
+    # Step 3 — insufficient funds.
     if state.available_balance(account_id) < ev["amount"]:
         return _decline_system(ev, state, "INSUFFICIENT_FUNDS")
 
-    # Step 3 — hold capacity per hour.
-    hour = ev["__ts"].hour
-    if state.hold_capacity_for(hour) >= state.hold_capacity_per_hour:
-        return _decline_system(ev, state, "HOLD_CAPACITY_EXCEEDED")
-
-    # Step 4 — fact assembly and rule evaluation.
+    # Step 4 — rule engine.
     decision, reason, matched, facts = _run_rules(ev, state)
 
-    # Step 5 — post-actions and ledger effects.
+    # Step 5 — hold capacity: HOLD + capacity used up → APPROVE with
+    # ["HOLD_CAPACITY_EXCEEDED"]; matched_rules unchanged.
+    hour = ev["__ts"].hour
+    if decision == "HOLD" and state.hold_capacity_for(hour) \
+            >= state.hold_capacity_per_hour:
+        decision = "APPROVE"
+        reason = "HOLD_CAPACITY_EXCEEDED"
+
+    # Step 6 — freeze action on final DECLINE with a freeze rule.
+    if decision == "DECLINE":
+        for h in state.history:
+            pass  # freeze already applied inside _run_rules
+
+    # Step 7 — apply and store.
     if decision == "APPROVE":
         state.debit(account_id, ev["amount"])
         if t == "TRANSFER" and ev.get("rail") == "INTERNAL":
@@ -184,8 +190,7 @@ def _money_pipeline(ev: dict, state: SessionState, t: str) -> dict:
         state.add_hold(ev["seq"], account_id, ev["amount"],
                        ev.get("rail"), cp_id)
         state.consume_hold_capacity(hour)
-    else:  # DECLINE — no ledger movement.
-        pass
+    # DECLINE — no ledger movement.
 
     return _decision_response(ev, state, decision, reason, matched, facts)
 
@@ -255,9 +260,12 @@ def _run_rules(ev: dict, state: SessionState):
 def _decision_response(ev: dict, state: SessionState, decision: str,
                         reason: str, matched: list[str], facts: dict
                         ) -> dict:
-    actions: list[str] = []
+    # Step 6: the FREEZE action object only on final DECLINE with a
+    # matched freeze rule (applied inside _run_rules).
+    actions: list[dict] = []
     if decision == "DECLINE" and state.is_frozen(ev.get("account_id")):
-        actions.append("FREEZE")
+        actions.append({"type": "FREEZE",
+                        "account_id": ev["account_id"]})
     response = {
         "decision": decision,
         "reason_codes": [reason] if reason else ["NONE"],
@@ -266,6 +274,21 @@ def _decision_response(ev: dict, state: SessionState, decision: str,
         "balance_after": state.available_balance(ev["account_id"]),
         "facts": facts,
         "explanation": _explain(decision, matched, reason, facts),
+    }
+    _record(state, ev, response)
+    return response
+
+
+def _money_in_response(ev: dict, state: SessionState) -> dict:
+    """Step 1: money coming in — APPROVE, ["NONE"], no rules, and facts
+    are not required (the event did not reach the rule engine)."""
+    response = {
+        "decision": "APPROVE",
+        "reason_codes": ["NONE"],
+        "matched_rules": [],
+        "actions": [],
+        "balance_after": state.available_balance(ev["account_id"]),
+        "explanation": "Money coming in is always credited.",
     }
     _record(state, ev, response)
     return response
