@@ -31,15 +31,23 @@ def _norm(s: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Boundary phrases ("X or less") must never be split as disjunctions.
+# Boundary phrases ("X or less", "is missing or null") must never be split
+# as disjunctions.
 # ---------------------------------------------------------------------------
-_OR_BOUNDARY = re.compile(r"\bor\s+(?:less|more|fewer|equal)\b",
-                          re.IGNORECASE)
+_OR_BOUNDARY = re.compile(
+    r"\bor\s+(?:less|more|fewer|equal|null|missing)\b",
+    re.IGNORECASE)
 
 
 def _split_top(text: str, pattern: str) -> list[str]:
     """Split at top-level occurrences of pattern, outside quotes and
-    parentheses, and never inside boundary phrases."""
+    parentheses, and never inside boundary phrases. Boundary fragments are
+    stashed and restored, so the SPLITTED parts keep them intact.
+
+    The match is anchored with a left-word-boundary context check so that
+    slicing at position i cannot create a false boundary inside a word
+    ("f|or" must not match \\bor\\b). Non-word patterns like "," are
+    exempt: they carry their own boundaries."""
     stash: list[str] = []
 
     def _blank(m: re.Match) -> str:
@@ -47,6 +55,8 @@ def _split_top(text: str, pattern: str) -> list[str]:
         return f"\x00{len(stash) - 1}\x00"
 
     guarded = _OR_BOUNDARY.sub(_blank, text)
+    # word_pattern: does the pattern itself start with a word-boundary?
+    word_pattern = re.compile(pattern).pattern.startswith("\\b")
     parts: list[str] = []
     cur: list[str] = []
     depth = 0
@@ -65,12 +75,16 @@ def _split_top(text: str, pattern: str) -> list[str]:
         elif ch == ")":
             depth -= 1
         elif depth == 0:
-            m = re.match(pattern, guarded[i:], re.IGNORECASE)
-            if m:
-                parts.append("".join(cur))
-                cur = []
-                i += m.end()
-                continue
+            if (not word_pattern
+                    or i == 0
+                    or not (guarded[i - 1].isalnum()
+                            or guarded[i - 1] == "_")):
+                m = re.match(pattern, guarded[i:], re.IGNORECASE)
+                if m:
+                    parts.append("".join(cur))
+                    cur = []
+                    i += m.end()
+                    continue
         cur.append(ch)
         i += 1
     parts.append("".join(cur))
@@ -145,18 +159,52 @@ def _b_out_count(m: re.Match) -> dict:
     return {"fact": f"f.out_count_{w}m", "op": "gte", "value": n}
 
 
-_leaf(
-    r"(?:(?:this|that|the)\s+)?(?:account|customer)\s+"
-    r"(?:(?:already|previously)\s+)?"
-    r"(?:(?:has\s+)?(?:made|sent|did)\s+)?"
-    r"(?:(?:at least|more than)\s+)?(?P<n>\d+)\s*(?:or more\s+)?"
+# Word order variants of the counted phrasing: "the account has already
+# made 4 or more outgoing payments...", "this account already made at
+# least 1 outgoing payment..." — has/already/made in any order.
+_OUTCOUNT_HEAD = (
+    r"(?:(?:this|that|the)\s+)?(?:account|customer)\s*"
+    r"(?:(?:has\s+|have\s+|already\s+|previously\s+|already\s+)*"
+    r"(?:made|sent|did)\s+)*"
+    r"(?:(?:has\s+|have\s+|already\s+|previously\s+|already\s+)*)"
+    r"(?:(?:at least|more than|no more than|fewer than)\s+)?"
+)
+_OUTCOUNT_TAIL = (
     r"(?:outgoing\s+)?payments?\s*(?:\([^)]*\))?"
     r"(?:\s+(?:of|from)\s+the same account)?"
     r"(?:\s*,?\s*whose time is)?\s+in the (?P<w>\d+) minutes? before"
     r"(?:\s+this|\s+the)?(?:\s+event|\s+one|\s+payment)?"
     r"(?:\s*\(both ends of the window included\))?"
-    r"(?:\s*\.\s*(?:[Oo]nce that matches|then)[^,]*)?",
+    r"(?:\s*\.\s*(?:[Oo]nce that matches|then)[^,]*)?"
+)
+
+_leaf(
+    _OUTCOUNT_HEAD
+    + r"(?P<n>\d+)\s*(?:or more\s+)?" + _OUTCOUNT_TAIL,
     _b_out_count)
+_leaf(
+    _OUTCOUNT_HEAD
+    + r"(?:(?:at least\s+)?(?P<n>\d+)\s+)"
+    + _OUTCOUNT_TAIL.replace(r"(?:\s+(?:of|from)\s+the same account)?",
+                              r"(?:\s+(?:of|from)\s+the same account)?"),
+    _b_out_count)
+# "this card was used for at least 3 earlier card payments in the 15
+# minutes before this one" → f.card_txn_{w}m gte 3 (same-card count).
+def _b_card_txn(m: re.Match) -> dict:
+    n, w = int(m.group("n")), int(m.group("w"))
+    from night_watch.features import FEATURE_INDEX
+    kw = f"f.card_txn_{w}m"
+    if kw not in FEATURE_INDEX:
+        raise CompilationError(f"card window {w} undefined")
+    return {"fact": kw, "op": "gte", "value": n}
+
+
+_leaf(
+    r"(?:this|that|the)\s+card\s+(?:was|has been)\s+used\s+(?:for\s+)?"
+    r"(?:at least\s+)?(?P<n>\d+)\s*(?:or more\s+)?"
+    r"(?:earlier\s+|previous\s+)?card payments?\s+in the (?P<w>\d+) "
+    r"minutes? before(?:\s+this|\s+the)?(?:\s+one|\s+event)?",
+    _b_card_txn)
 
 
 # --- generic counted-feature phrasing: "<kind phrase> ... in the N minutes
@@ -189,11 +237,16 @@ _leaf(
 
 
 # --- amount boundary on event.amount --------------------------------------
+# Order matters: "X or more" with an optional unit word between number and
+# bound ("5000 Taka or more", "60 minutes or less") is checked first.
 _BOUNDARY_TABLE: list[tuple[str, str]] = [
     (r"\bat least\s+(?P<v>\d+)", "gte"),
-    (r"(?P<v>\d+)\s+or more", "gte"),
+    (r"\bno more than\s+(?P<v>\d+)", "lte"),
+    (r"(?P<v>\d+)\s+(?:Taka|taka|minutes?|hours?|days?|times?)?\s*or more",
+     "gte"),
     (r"\bat most\s+(?P<v>\d+)", "lte"),
-    (r"(?P<v>\d+)\s+or less", "lte"),
+    (r"(?P<v>\d+)\s+(?:Taka|taka|minutes?|hours?|days?|times?)?\s*or less",
+     "lte"),
     (r"\bmore than\s+(?P<v>\d+)", "gt"),
     (r"\bless than\s+(?P<v>\d+)", "lt"),
 ]
@@ -224,6 +277,8 @@ _ISNEW = [
     r"(?:has |have )?never paid before",
     r"(?:the\s+)?payee (?:is|was) new",
     r"the payee (?:is|was) new to (?:this|the) customer",
+    r"the payee(?:'?s?)? being new",
+    r"the payee (?:is|was) one never paid before",
 ]
 
 
@@ -234,41 +289,163 @@ def _try_isnew(text: str) -> dict | None:
     return None
 
 
+# --- enum verb phrases: "the transfer was sent by RTGS" ---------------------
+_ENUM_VALUE_WORDS = {
+    "NPSB": "NPSB", "BEFTN": "BEFTN", "RTGS": "RTGS", "INTERNAL":
+        "INTERNAL", "ONLINE": "ONLINE", "POS": "POS",
+    "SMS_OTP": "SMS_OTP", "CALL_CENTER": "CALL_CENTER",
+}
+_ENUM_PLAIN = {
+    "npsb": "NPSB", "beftn": "BEFTN", "rtgs": "RTGS", "internal":
+        "INTERNAL", "online": "ONLINE", "pos": "POS",
+    "sms_otp": "SMS_OTP", "call_center": "CALL_CENTER", "call center":
+        "CALL_CENTER",
+    "elderly": "ELDERLY", "elderly customers": "ELDERLY",
+    "an elderly customer": "ELDERLY", "student": "STUDENT",
+    "students": "STUDENT", "salaried": "SALARIED",
+    "business": "BUSINESS", "expat family": "EXPAT_FAMILY",
+    "expat families": "EXPAT_FAMILY", "general": "GENERAL",
+    "fraud": "FRAUD", "legit": "LEGIT",
+}
+
+
+def _try_enum_leaf(text: str) -> dict | None:
+    m = re.fullmatch(
+        r"(?:the\s+)?(?:transfer|payment|event|remittance)\s+(?:was\s+|is\s+)?"
+        r"(?:sent|made|done)\s+(?:by\s+|through\s+|over\s+|using\s+)?"
+        r"(?P<word>[A-Za-z_ ]+?)\s*",
+        text, re.IGNORECASE)
+    if m:
+        w = m.group("word").strip().lower()
+        if w in _ENUM_PLAIN:
+            # only rail/entry words make sense on a transfer verb phrase
+            if _ENUM_PLAIN[w] in ("NPSB", "BEFTN", "RTGS", "INTERNAL"):
+                return {"fact": "event.rail", "op": "eq",
+                        "value": _ENUM_PLAIN[w]}
+    return None
+
+
 # ---------------------------------------------------------------------------
 # The generic leaf path: fact phrase resolution + comparison grammar.
 # ---------------------------------------------------------------------------
 FACT_PHRASES: list[tuple[str, str]] = [
-    # built-in facts
+    # ---- built-in facts ----------------------------------------------------
     (r"\bavailable balance\b", "account.balance"),
+    (r"\bthe (?:customer'?s? )?balance (?:of|in) the account\b",
+     "account.balance"),
     (r"\b(?:geo|place|location)\s+(?:is|was)\s+(?:exactly\s+)?(?:the\s+)?"
      r"(?:customer'?s?\s+)?(?:home|usual)\s+(?:city or district|place|geo)",
      "txn.geo_is_home"),
+    (r"\b(?:geo|place|location) (?:is|was) (?:the )?customer'?s? home\b",
+     "txn.geo_is_home"),
+    (r"\b(?:the\s+)?(?:geo|place|location)\s+(?:is|was)\s+the\s+"
+     r"customer'?s?\s+usual\s+(?:city|district)\b", "txn.geo_is_home"),
     (r"\b(?:the\s+)?amount\s+as a percentage of the (?:customer'?s?\s+)?"
      r"average monthly outgoing\b", "txn.amount_pct_of_monthly_avg"),
-    (r"\bhow many days ago\b.*\bpayee\b", "counterparty.first_seen_days"),
-    (r"\bdays (?:ago )?since the customer first paid this payee\b",
+    (r"\b(?:the\s+)?(?:amount|payment)\s+as a percentage of\b",
+     "txn.amount_pct_of_monthly_avg"),
+    (r"\bhour (?:a clock in Dhaka showed|shown in Dhaka|in Dhaka)"
+     r"(?:\s+when|\s+at which)?(?:\s+the\s+event)?\s+happened\b",
+     "txn.hour"),
+    (r"\bthe hour in Dhaka\b", "txn.hour"),
+    (r"\bhour of the (?:event|night)\b", "txn.hour"),
+    (r"\bhow many days ago\b.{0,40}\bpayee\b",
      "counterparty.first_seen_days"),
+    (r"\bdays? (?:ago )?since the customer first paid this payee\b",
+     "counterparty.first_seen_days"),
+    (r"\bdays? since the customer first paid\b.{0,30}\bpayee\b",
+     "counterparty.first_seen_days"),
+    (r"\b(?:the\s+)?payee (?:is|was) new\b", "counterparty.is_new"),
     (r"\b(?:payee|counterparty|this payee)\s+(?:is |was )?(?:confirmed|"
      r"known|flagged)\s+(?:as\s+)?(?:a\s+)?fraudster\b",
      "counterparty.confirmed_fraud"),
     (r"\bconfirmed (?:as )?(?:a )?fraudster\b",
      "counterparty.confirmed_fraud"),
-    (r"\bminutes? (?:since|that had passed|which had passed)\b"
-     r".{0,80}\bbeneficiar\w+\b",
+    (r"\b(?:the\s+)?(?:payee|counterparty)\s+(?:is|was)\s+(?:a\s+)?"
+     r"fraudster\b", "counterparty.confirmed_fraud"),
+    (r"\bminutes? (?:since|that had passed|which had passed|that "
+     r"passed)\b.{0,100}\bbeneficiar\w+\b",
      "counterparty.mins_since_beneficiary_add"),
-    # minutes-since features
+    (r"\bminutes? .{0,80}added .{0,60}beneficiar\w+\b",
+     "counterparty.mins_since_beneficiary_add"),
+
+    # ---- minutes-since features (loose tails) ------------------------------
     (r"\bminutes? since .{0,40}\b(?:latest |last )?SIM swap\b",
+     "f.mins_since_sim_swap"),
+    (r"\bminutes? (?:had passed|passed) since .{0,60}SIM swap\b",
+     "f.mins_since_sim_swap"),
+    (r"\b(?:the\s+)?SIM swap was .{0,30}\bminutes? ago\b",
      "f.mins_since_sim_swap"),
     (r"\bminutes? since .{0,40}device change\b",
      "f.mins_since_device_change"),
     (r"\bminutes? since .{0,40}(?:last |latest )failed login\b",
+     "f.mins_since_fail"),
+    (r"\bminutes? since .{0,40}(?:the )?customer .{0,30}failed to log in\b",
      "f.mins_since_fail"),
     (r"\bminutes? since .{0,40}(?:last |latest )successful login\b",
      "f.mins_since_login"),
     (r"\bminutes? since .{0,40}(?:last |latest )logged in\b",
      "f.mins_since_login"),
     (r"\bminutes? since .{0,40}last outgoing payment\b", "f.mins_since_out"),
+    (r"\bminutes? since .{0,40}last (?:payment|purchase|outgoing)\b",
+     "f.mins_since_out"),
     (r"\bminutes? since .{0,40}password reset\b", "f.mins_since_reset"),
+    (r"\bminutes? .{0,40}since .{0,30}password reset\b",
+     "f.mins_since_reset"),
+    (r"\bminutes? (?:had passed|passed) since .{0,40}password reset\b",
+     "f.mins_since_reset"),
+    (r"\bminutes? have passed since .{0,60}\b",
+     None),  # resolved by the specific tail below (never a generic hit)
+
+    # ---- latest-field features --------------------------------------------
+    (r"\bmemo of the latest earlier transfer\b", "f.last_memo"),
+    (r"\b(?:the )?memo of the (?:latest|last) (?:earlier )?transfer\b",
+     "f.last_memo"),
+    (r"\b(?:the )?memo of the (?:latest|last) (?:earlier )?(?:transfer|"
+     r"MFS cash-?out|outgoing)\b", "f.last_out_memo"),
+    (r"\b(?:the )?method of the (?:latest|last) (?:earlier )?password "
+     r"reset\b", "f.last_reset_method"),
+    (r"\b(?:the )?last reset method\b", "f.last_reset_method"),
+    (r"\b(?:the )?new device of the (?:latest|last) (?:earlier )?device "
+     r"change\b", "f.new_device"),
+
+    # ---- event-field plain names (the desk's names from §2) ----------------
+    (r"\bthe payee (?:is|was) new\b", "counterparty.is_new"),
+    (r"\bthe payee being new\b", "counterparty.is_new"),
+    (r"\bthe (?:amount|payment amount)\b", "event.amount"),
+    (r"\bthe amount\b", "event.amount"),
+    (r"\bthe (?:customer'?s? )?memo\b", "event.memo"),
+    (r"\bthe (?:transfer'?s? )?memo\b", "event.memo"),
+    (r"\bthe merchant'?s? (?:category|country)\b", None),  # resolved below
+    (r"\bthe merchant'?s? country\b", "event.merchant.country"),
+    (r"\bthe merchant'?s? category\b", "event.merchant.category"),
+    (r"\bthe (?:rail|transfer rail)\b", "event.rail"),
+    (r"\bthe (?:geo|place|location) (?:of|for) this event\b", "event.geo"),
+    (r"\bthe (?:device|device id)\b", "event.device_id"),
+    (r"\bthe (?:card|card id)\b", "event.card_id"),
+    (r"\bthe (?:agent|MFS agent)\b", "event.agent_id"),
+    (r"\bthe biller'?s? category\b", "event.biller_category"),
+    (r"\bthe (?:salary'?s? )?source\b", "event.source"),
+    (r"\bthe remittance'?s? source country\b", "event.source_country"),
+    (r"\bthe (?:login'?s? )?(?:geo|place|location)\b", "event.geo"),
+    (r"\bthe login worked\b", "event.success"),
+    (r"\bthe payee'?s? account\b", "event.counterparty.account_id"),
+    (r"\bthe payee'?s? bank\b", "event.counterparty.bank"),
+    (r"\bthe payee'?s? name\b", "event.counterparty.name"),
+    (r"\bthe customer'?s? (?:segment|kind of customer)\b",
+     "event.customer.segment"),
+    (r"\bthe customer'?s? age band\b", "event.customer.age_band"),
+    (r"\bthe customer'?s? age\b", "event.customer.age_band"),
+    (r"\bthe customer'?s? account age\b", "event.customer.account_age_days"),
+    (r"\b(?:days|the days) since the account was opened\b",
+     "event.customer.account_age_days"),
+    (r"\bthe customer'?s? last active days\b",
+     "event.customer.last_active_days"),
+    (r"\bthe customer'?s? average monthly (?:outgoing|out)\b",
+     "event.customer.avg_monthly_out"),
+    (r"\bthe customer'?s? (?:usual )?(?:city|district|home geo|home)\b",
+     "event.customer.home_geo"),
+    (r"\bthe customer\b(?!'.*s )", "event.customer.id"),
 ]
 
 KEYWORDS_ALL = [
@@ -347,6 +524,13 @@ class Compiler:
     ]
 
     def _parse_outcome(self, text: str) -> dict:
+        # Strip trailing connective sentences first: "Then decline it ..."
+        # and "Once that matches, ..." — the leading connective would
+        # otherwise glue onto the condition residue.
+        text = re.sub(r"[.;]\s*Then\s+(?=decline|hold|approve)",
+                      ". ", text, flags=re.IGNORECASE)
+        text = re.sub(r"[.;]\s*Once that matches,?\s+",
+                      ". ", text, flags=re.IGNORECASE)
         stop = False
         m = self._STOP_TRUE.search(text)
         if m:
@@ -419,15 +603,35 @@ class Compiler:
         return self._parse_bool_expr(text)
 
     def _split_list(self, text: str) -> list[str]:
-        """A spoken list: split at commas and 'and' at the top level."""
-        parts = _split_top(text, r"\band\b")
+        """A spoken list: split at commas and 'and' at the top level.
+
+        A quoted list after "these:" ("one of these: \"A\", \"B\"") is
+        atomic: its commas are not list commas, and the "one of these:"
+        marker must survive in the child leaf. The and-split also runs on
+        the guarded text so a quoted "and" never splits."""
+        stash: list[str] = []
+        pattern = re.compile(
+            r"(?P<marker>(?:(?:one|none) of these:|these:))\s+"
+            r"(?P<tail>\"[^\"]*\"(?:\s*,\s*\"[^\"]*\")*)", re.IGNORECASE)
+
+        def _blank(m: re.Match) -> str:
+            stash.append(m.group("tail"))
+            return f"{m.group('marker')} \x00Q{len(stash) - 1}\x00"
+
+        guarded = pattern.sub(_blank, text)
+        parts = _split_top(guarded, r"\band\b")
         out: list[str] = []
         for chunk in parts:
             for sub in _split_top(chunk, r","):
-                sub = sub.strip(" ,")
+                sub = self._restore_quoted(sub, stash).strip(" ,")
                 if sub:
                     out.append(sub)
         return out
+
+    @staticmethod
+    def _restore_quoted(s: str, stash: list[str]) -> str:
+        return re.sub(r"\x00Q(\d+)\x00",
+                      lambda m: stash[int(m.group(1))], s)
 
     def _parse_bool_expr(self, text: str) -> dict:
         m = re.match(r"^it is not the case that\b", text, re.IGNORECASE)
@@ -486,11 +690,16 @@ class Compiler:
         leaf = _try_isnew(text)
         if leaf is not None:
             return leaf
+        leaf = _try_enum_leaf(text)
+        if leaf is not None:
+            return leaf
         leaf = _try_amount_leaf(text)
         if leaf is not None:
             return leaf
-        # is_missing
-        m = re.search(r"\bis missing or null\b", text, re.IGNORECASE)
+        # is_missing — BEFORE the generic "is" path, and accept the
+        # residual "is missing"/"is null" on its own too.
+        m = re.search(r"\bis missing or null\b|\bis missing\b|\bis null\b",
+                       text, re.IGNORECASE)
         if m:
             fact = self._resolve_fact_keyword(
                 text[:m.start()].strip(" ,."))
@@ -503,15 +712,29 @@ class Compiler:
                 text[:m.start()].strip(" ,."))
             items = re.findall(r'"([^"]*)"', text[m.end():])
             return {"fact": fact, "op": "contains_any", "value": items}
-        # in / not_in
-        m = re.search(r"\bis (?:one|none) of (?:these:?\s*)?", text,
-                      re.IGNORECASE)
-        if m:
+        # in / not_in — the desk always says "these:" before the list.
+        m = re.search(r"\bis (?:one|none) of (?:these\b:?|these:)?\s*",
+                      text, re.IGNORECASE)
+        if m and ("these" in m.group(0).lower()
+                  or '"' in text[m.end():]):
             negate = "none" in m.group(0).lower()
             fact = self._resolve_fact_keyword(text[:m.start()].strip(" ,."))
             items = self._value_list(text[m.end():])
             return {"fact": fact, "op": "not_in" if negate else "in",
                     "value": items}
+        # numeric boundary BEFORE the eq-path: "the amount is 5000 Taka
+        # or more" is gte, not eq("5000 Taka or more").
+        for pat, op in _BOUNDARY_TABLE:
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                v = int(m.group("v"))
+                phrase = (text[:m.start()] + " " +
+                          text[m.end():]).strip(" ,.")
+                # strip a trailing "Taka" left in the phrase
+                phrase = re.sub(r"\bTaka\b", " ", phrase,
+                                flags=re.IGNORECASE)
+                fact = self._resolve_fact_keyword(phrase)
+                return {"fact": fact, "op": op, "value": v}
         # neq
         m = re.search(r"\bis not equal to\b|\bis something other than\b",
                       text, re.IGNORECASE)
@@ -519,22 +742,22 @@ class Compiler:
             fact = self._resolve_fact_keyword(text[:m.start()].strip(" ,."))
             value = self._scalar_value(text[m.end():].strip(" ,."))
             return {"fact": fact, "op": "neq", "value": value}
-        # eq (typed)
+        # eq (typed) — "is one of the elderly customers" as a whole: the
+        # eq-value may carry "one of the ... words", meaning a plain enum.
         m = (re.search(r"\bis equal to\b|\bequals?\b", text, re.IGNORECASE)
              or re.search(r"\bis\b", text, re.IGNORECASE))
         if m:
             fact = self._resolve_fact_keyword(text[:m.start()].strip(" ,."))
-            value = self._scalar_value(text[m.end():].strip(" ,."))
+            value = self._scalar_value(
+                text[m.end():].strip(" ,."))
+            # Value-aware re-pointing: a segment value on "the customer"
+            # means the segment field ("the customer" alone is too weak a
+            # phrase to carry a segment; the value disambiguates).
+            if fact == "event.customer.id" and isinstance(value, str) \
+                    and value in ("STUDENT", "SALARIED", "BUSINESS",
+                                  "ELDERLY", "EXPAT_FAMILY", "GENERAL"):
+                fact = "event.customer.segment"
             return {"fact": fact, "op": "eq", "value": value}
-        # numeric boundary on a resolved fact
-        for pat, op in _BOUNDARY_TABLE:
-            m = re.search(pat, text, re.IGNORECASE)
-            if m:
-                v = int(m.group("v"))
-                phrase = (text[:m.start()] + " " +
-                          text[m.end():]).strip(" ,.")
-                fact = self._resolve_fact_keyword(phrase)
-                return {"fact": fact, "op": op, "value": v}
         raise CompilationError(f"unrecognised leaf: {text!r}")
 
     def _resolve_fact_keyword(self, phrase: str) -> str:
@@ -544,10 +767,13 @@ class Compiler:
         kw = KEYWORD_BY_LOWER.get(phrase.lower())
         if kw:
             return kw
+        # Longest match wins; None-keyword rows are placeholders that
+        # never win (they let longer real rows take precedence).
         best: tuple[int, str] | None = None
         for pat, kw2 in FACT_PHRASES:
             m = re.search(pat, phrase, re.IGNORECASE)
-            if m and (best is None or len(m.group(0)) > best[0]):
+            if m and kw2 is not None and (
+                    best is None or len(m.group(0)) > best[0]):
                 best = (len(m.group(0)), kw2)
         if best:
             return best[1]
@@ -573,6 +799,22 @@ class Compiler:
         m = re.fullmatch(r'the string "([^"]*)"', text, re.IGNORECASE)
         if m:
             return m.group(1)
+        # Enum values said in plain words: "the elderly customers",
+        # "elderly customers", "one of the elderly customers",
+        # "aged 60 or more" → 60+.
+        m = re.fullmatch(
+            r"(?:one of the\s+|the\s+)?([A-Za-z][A-Za-z_ ]*)", text)
+        if m:
+            words = m.group(1).strip().lower()
+            if words in _ENUM_PLAIN:
+                return _ENUM_PLAIN[words]
+            if words.rstrip("s") in _ENUM_PLAIN:
+                return _ENUM_PLAIN[words.rstrip("s")]
+        m = re.fullmatch(r"aged (\d+) or more", text, re.IGNORECASE)
+        if m:
+            band = f"{m.group(1)}+"
+            if band in ("60+",):
+                return "60+"
         raise CompilationError(f"unrecognised value: {text!r}")
 
     def _value_list(self, text: str) -> list[Any]:
