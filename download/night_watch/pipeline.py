@@ -57,13 +57,15 @@ def _fmt_fact(v: Any) -> str:
     return str(v)
 
 
-def _explain(decision: str, matched: list[str], reason: str,
+def _explain(decision: str, matched: list[str], reason: Any,
              facts: dict) -> str:
+    if isinstance(reason, str):
+        reason = [reason]
+    reason_txt = ", ".join(reason)
     if matched:
-        rule = matched[0]
-        return (f"{decision} by {rule} ({reason}); "
+        return (f"{decision} by {', '.join(matched)} ({reason_txt}); "
                 f"facts: {_facts_str(facts)}.")
-    return (f"{decision} by default ({reason}); "
+    return (f"{decision} by default ({reason_txt}); "
             f"facts: {_facts_str(facts)}.")
 
 
@@ -169,8 +171,10 @@ def _money_pipeline(ev: dict, state: SessionState, t: str) -> dict:
     if state.available_balance(account_id) < ev["amount"]:
         return _decline_system(ev, state, "INSUFFICIENT_FUNDS")
 
-    # Step 4 — rule engine.
-    decision, reason, matched, facts = _run_rules(ev, state)
+    # Step 4 — rule engine (pure: proposes decision, reasons, matches,
+    # facts and a freeze candidate; no state mutation here).
+    decision, reason, matched, facts, freeze_candidate = _run_rules(
+        ev, state)
 
     # Step 5 — hold capacity: HOLD + capacity used up → APPROVE with
     # ["HOLD_CAPACITY_EXCEEDED"]; matched_rules unchanged.
@@ -178,12 +182,13 @@ def _money_pipeline(ev: dict, state: SessionState, t: str) -> dict:
     if decision == "HOLD" and state.hold_capacity_for(hour) \
             >= state.hold_capacity_per_hour:
         decision = "APPROVE"
-        reason = "HOLD_CAPACITY_EXCEEDED"
+        reason = ["HOLD_CAPACITY_EXCEEDED"]
 
-    # Step 6 — freeze action on final DECLINE with a freeze rule.
-    if decision == "DECLINE":
-        for h in state.history:
-            pass  # freeze already applied inside _run_rules
+    # Step 6 — freeze: ONLY on the final DECLINE with a matching freeze
+    # rule (§10.2 step 6). A HOLD or APPROVE (incl. capacity conversion)
+    # never freezes.
+    if decision == "DECLINE" and freeze_candidate:
+        state.freeze(account_id)
 
     # Step 7 — apply and store.
     if decision == "APPROVE":
@@ -200,7 +205,8 @@ def _money_pipeline(ev: dict, state: SessionState, t: str) -> dict:
         state.consume_hold_capacity(hour)
     # DECLINE — no ledger movement.
 
-    return _decision_response(ev, state, decision, reason, matched, facts)
+    return _decision_response(ev, state, decision, reason, matched, facts,
+                              freeze_candidate)
 
 
 # ---------------------------------------------------------------------------
@@ -249,34 +255,36 @@ def process_beneficiary_add(ev: dict, state: SessionState) -> dict:
 # ---------------------------------------------------------------------------
 
 def _run_rules(ev: dict, state: SessionState):
+    """Rule evaluation is pure: no financial state mutation (§10.2 step 4
+    precedes steps 5–6). Returns the FREEZE CANDIDATE; the pipeline applies
+    the actual freeze only at step 6 on a final DECLINE."""
     ruleset = state.ruleset
     referenced = ruleset.referenced_facts()
     facts, missing = assemble_facts(ev, state, referenced)
     decision, reason, matched, freeze, _, _ = evaluate_ruleset(
         ruleset, facts, missing)
-    if freeze:
-        acct = ev.get("account_id")
-        if acct:
-            state.freeze(acct)
     # Surface the referenced facts of enabled rules, except trivial
-    # event.* fields (Night 0 graded behaviour: event.amount absent).
+    # event.* fields (Night 0 graded behaviour: event.amount absent) and
+    # internal unknown-fact identifiers (§8.2 allows leaving them out).
     surfaced = {k: v for k, v in facts.items()
-                 if not k.startswith("event.")}
-    return decision, reason, matched, surfaced
+                if not k.startswith("event.")
+                and not k.startswith("__unknown.")}
+    return decision, reason, matched, surfaced, freeze
 
 
 def _decision_response(ev: dict, state: SessionState, decision: str,
-                        reason: str, matched: list[str], facts: dict
-                        ) -> dict:
-    # Step 6: the FREEZE action object only on final DECLINE with a
-    # matched freeze rule (applied inside _run_rules).
+                        reason: str, matched: list[str], facts: dict,
+                        freeze_candidate: bool = False) -> dict:
+    # Step 6: the FREEZE action object only on the final DECLINE caused
+    # by a matching freeze rule (the freeze itself was applied at step 6
+    # in _money_pipeline). Never inferred from prior frozen state.
     actions: list[dict] = []
-    if decision == "DECLINE" and state.is_frozen(ev.get("account_id")):
+    if decision == "DECLINE" and freeze_candidate:
         actions.append({"type": "FREEZE",
                         "account_id": ev["account_id"]})
     response = {
         "decision": decision,
-        "reason_codes": [reason] if reason else ["NONE"],
+        "reason_codes": reason,
         "matched_rules": list(matched),
         "actions": actions,
         "balance_after": state.available_balance(ev["account_id"]),

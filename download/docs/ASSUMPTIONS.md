@@ -34,3 +34,21 @@ reading; the one this service implements, with its source.
 9. **Compiler coverage**: the deterministic parser recognises the §1.7
    conventions; anything untranslatable raises CompilationError (422),
    never a guess.
+
+## Final-sprint clarifications (this audit cycle)
+
+10. **Undefined facts** (Rule Language §1.6 item 5): compile to internal
+    missing-fact identifiers; 422 is reserved for untranslatable rule
+    STRUCTURE (no decision word, gibberish). A "risk score" rule compiles
+    and simply never matches.
+11. **Pending duplicates**: the first payload to arrive for a pending seq
+    owns it; identical later copies wait and share the owner's stored
+    response; conflicting ones get 409 PAYLOAD_MISMATCH (§6/§8.4 read).
+12. **FREEZE candidate**: freeze flags only take effect when the FINAL
+    decision is DECLINE (§10.2 step 6) — a freeze rule that matches when
+    the decision converts to APPROVE (capacity) or is HOLD does not freeze.
+13. **reason_codes**: every matched rule contributes its reason in
+    evaluation order; duplicates removed; ["NONE"] when nothing to report.
+    The spec fixes order, not dedup — dedup is our documented reading.
+14. **Untrusted metadata**: a client extra field named __ts is ignored;
+    internal timestamps are always rebuilt from the envelope.

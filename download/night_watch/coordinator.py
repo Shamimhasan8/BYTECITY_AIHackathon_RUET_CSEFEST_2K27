@@ -49,12 +49,16 @@ class Coordinator:
         (features, facts, history) relies on it. The lock is held only
         for state transitions; a gap wait RELEASES it (cond.wait) so the
         missing event's own request can enter meanwhile.
+
+        __ts is ALWAYS rebuilt from the envelope's ts — a client-supplied
+        extra field named __ts is untrusted metadata (§7.2: unlisted
+        fields are ignored) and must never influence internal state.
         """
         session_id = ev["session_id"]
         gs = self.get_or_create(session_id)
+        ev.pop("__ts", None)
         with gs.lock:
-            if "__ts" not in ev:
-                ev["__ts"] = _parse_ts(ev.get("ts"))
+            ev["__ts"] = _parse_ts(ev.get("ts"))
             return self._process(gs, ev)
 
     # -- internal ---------------------------------------------------------
@@ -97,12 +101,54 @@ class Coordinator:
         if seq < state.next_expected_seq or seq < gs.highest_applied:
             raise stale_seq()
 
+        # Pending duplicate ownership: first payload to claim a pending
+        # seq owns it. Identical payload → this caller waits and shares
+        # the owner's result; conflicting payload → 409. The owner's
+        # buffered event is never replaced.
+        if seq in gs.waiting:
+            owner = gs.waiting[seq]
+            if _payload_of(ev) != _payload_of(owner):
+                raise ApiError(409, "PAYLOAD_MISMATCH")
+            # identical: wait for the owner's application, then replay
+            return self._await_pending(gs, ev)
+
         # Gap: park and wait up to gap_timeout_ms for the missing seq.
         if seq > state.next_expected_seq:
             return self._handle_gap(gs, ev)
 
         # Our turn: apply, then wake every parked waiter. gs.cond shares
         # gs.lock, which we already hold — notify without re-acquiring.
+        response = gs.apply(ev)
+        state.next_expected_seq = seq + 1
+        gs.cond.notify_all()
+        return response
+
+    def _await_pending(self, gs: "_GuardedSession", ev: dict) -> dict:
+        """An identical duplicate of a PENDING (parked) event: wait for the
+        owner's application and share its stored response. The owner's
+        application notifies gs.cond; the gap logic below the owner also
+        applies parked events in seq order. Timeout = gap_timeout_ms: after
+        that the owner was applied or the hole given up; if the response is
+        somehow still missing, fall through to normal processing."""
+        state = gs.state
+        seq = ev["seq"]
+        deadline = time.monotonic() + max(0, state.gap_timeout_ms) / 1000.0
+        while seq not in state.responses and time.monotonic() < deadline:
+            gs.cond.wait(max(0.001, deadline - time.monotonic()))
+        if seq in state.responses:
+            return state.responses[seq]
+        # Owner not applied within the gap window: process normally
+        # (identical payload, so it is safe to take over the turn).
+        return self._process_after_pending_wait(gs, ev)
+
+    def _process_after_pending_wait(self, gs: "_GuardedSession",
+                                     ev: dict) -> dict:
+        seq = ev["seq"]
+        state = gs.state
+        if seq < state.next_expected_seq or seq < gs.highest_applied:
+            raise stale_seq()
+        if seq > state.next_expected_seq:
+            return self._handle_gap(gs, ev)
         response = gs.apply(ev)
         state.next_expected_seq = seq + 1
         gs.cond.notify_all()

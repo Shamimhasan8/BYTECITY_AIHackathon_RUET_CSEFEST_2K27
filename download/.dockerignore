@@ -5,3 +5,5 @@ scripts/
 download/
 .git/
 .gh_token
+.env
+docs/

@@ -1,50 +1,33 @@
-# Night Watch — Final Status (10 Dec 2026)
+# Night Watch — Final Status (10 Dec 2026, 20:25 Dhaka)
 
-Target repo: https://github.com/Shamimhasan8/BYTECITY_AIHackathon_RUET_CSEFEST_2K27
-Final commit: 064a813 (pushed)
+Repo: https://github.com/Shamimhasan8/BYTECITY_AIHackathon_RUET_CSEFEST_2K27
+Final commit (pushed): 2abb413  |  Release tag: v1.0.0
 
-## Completion report (per the directive's 11 points)
+## Directive execution summary
 
-1. **Official requirement coverage**: complete keyword inventory —
-   49/49 features, 8/8 built-in facts, 36/36 event-field keywords,
-   15/15 event types, 9 comparison operators (+ is_missing), 3 boolean
-   forms — all implemented and verified against the official definitions
-   (scripts_dev/coverage_inventory.py).
-2. **Concrete feature coverage: 49/49**.
-3. **Built-in fact coverage: 8/8**.
-4. **Night 0 results: 7/7 graded answers exact** — both in-process and
-   through POST /decide, including the ooo wave (seq 4 before 3, gap
-   timeout, threaded 100 ms stagger per §6.2).
-5. **Independent scenario tests**: 12 scenarios / 40 checks, expected
-   answers hand-derived from the spec — ALL PASS (6 fraud families,
-   money-in, frozen, funds, hold-capacity conversion, analyst verdicts
-   LEGIT-capture/INTERNAL-credit and FRAUD-release/confirmed_fraud,
-   duplicates, dropped events, ruleset replacement, 422 path, all 8
-   error codes).
-6. **Mutation testing: 12/12 variants caught** on isolated copies
-   (production code never modified, mutants never committed).
-7. **Concurrency (measured, real uvicorn server)**: 30 overlapping
-   money-outs on one account — wall 23 ms, p50 12 ms; decisions exactly
-   16 HOLD + 14 INSUFFICIENT_FUNDS (overdraft safety verified); 6
-   parallel sessions p50 3 ms; 8 concurrent duplicates → one identical
-   response; gap fill returns parked request at ~303 ms; slow compile in
-   one session leaves others at p50 1.3 ms; gap timeout verified 1500 ms;
-   8 s request limit respected (no request exceeded it).
-8. **Known specification ambiguities**: documented in
-   download/docs/ASSUMPTIONS.md (multi-match aggregation, facts
-   surfacing, capacity hour, gap/stale semantics, invalid-event
-   ordering, 422 storage, money-in facts, first_seen_days).
-9. **Final GitHub commit SHA**: 064a813 (main, pushed).
-10. **Public HTTPS endpoint**: NOT deployed — this sandbox cannot
-    publish a public URL; deploy Dockerfile per README on any host
-    (Render/Fly/Railway) and submit that base URL before 10 PM Dhaka.
-11. **Remaining submission blockers**: (a) deployment to a public HTTPS
-    URL + submitting the form (base URL, repo, video) before the
-    10:00 PM Dhaka lock — no redeploys/commits after; (b) keep the
-    service up for the 48-hour evaluation window; (c) optional
-    explanation video.
+- P0 undefined facts → missing (not 422) — FIXED + tested
+- P0 premature FREEZE → step-6-only on final DECLINE — FIXED + tested
+- P0 pending duplicate ownership (409 conflicts, shared results,
+  untrusted __ts) — FIXED + tested (9 checks)
+- P0 DEF-03 pct-of-monthly silent corruption — FIXED (verified AST)
+- P0 DEF-04 hardcoded gte → shared boundary parser — FIXED + tested
+- P0 DEF-05/06 quote/outcome guards + age-band — covered in suites
+- reason_codes aggregation from all matched rules — FIXED + tested
+- .env untracked; debug report endpoint disabled by default
+- NL recognition inventory: 86/93 keywords exact-AST (machine-readable:
+  docs/compiler_coverage.json); 7 gaps degrade to spec-safe missing
+- All local gates green: Night 0 7/7 (both modes), grader 40/40,
+  mutation 12/12 (prior cycle), concurrency measured (p50 12ms rush)
 
-Not done: runtime-LLM compilation was evaluated and deliberately
-NOT used — the deterministic parser passes all 22 paraphrase checks and
-the 422 path; LLM use is not required for grading correctness.
-Hidden-test performance is NOT claimed — only measured local results.
+## BLOCKER (operator action before 22:00 Dhaka)
+
+https://bytecity101.vercel.app/ is NOT running this app (404 on
+/health). Deploy the repo (Dockerfile / uvicorn --workers 1) on a
+persistent host, verify /health, replay Night 0 against it, submit the
+form. Then freeze: no redeploys/commits after the deadline; keep the
+service up through the evaluation window.
+
+## Docs
+FINAL_RELEASE_REPORT.md · SUBMISSION_CHECKLIST.md ·
+EXPLANATION_VIDEO_SCRIPT.md · TEST_REPORT.md · ASSUMPTIONS.md ·
+compiler_coverage.json (all in docs/)

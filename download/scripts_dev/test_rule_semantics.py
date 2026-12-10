@@ -141,7 +141,7 @@ def run() -> None:
     d, r, matched, _, _, _ = evaluate_ruleset(rs, facts, set())
     expect("stop rule ends evaluation",
            (d, r, matched),
-           ("DECLINE", "MULE_ACTIVITY", ["S"]))
+           ("DECLINE", ["MULE_ACTIVITY"], ["S"]))
 
     # non-matching stop rule has no effect
     rs = CompiledRuleset("T", {"decision": "DECLINE", "reason": "NONE"},
@@ -167,7 +167,7 @@ def run() -> None:
     rs = CompiledRuleset("T", {"decision": "HOLD", "reason": "NONE"},
                          [rule("X", 1, leaf("event.amount", "gte", 9999))])
     d, r, matched, _, _, _ = evaluate_ruleset(rs, facts, set())
-    expect("default applies", (d, r, matched), ("HOLD", "NONE", []))
+    expect("default applies", (d, r, matched), ("HOLD", ["NONE"], []))
 
     # unknown fact counts as missing
     d, r, matched, _, _, _ = evaluate_ruleset(

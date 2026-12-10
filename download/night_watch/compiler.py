@@ -30,12 +30,27 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+# Undefined facts minted by the compiler (Rule Language §1.6 item 5).
+# They evaluate as missing; never surface in response facts.
+UNKNOWN_FACTS: dict[str, str] = {}
+
+
 # ---------------------------------------------------------------------------
 # Boundary phrases ("X or less", "is missing or null") must never be split
 # as disjunctions.
 # ---------------------------------------------------------------------------
 _OR_BOUNDARY = re.compile(
     r"\bor\s+(?:less|more|fewer|equal|null|missing)\b",
+    re.IGNORECASE)
+
+# Noun pairs joined by and/or inside official feature descriptions
+# ("transfers and logins", "transfers or MFS cash-outs", "logins or
+# transfers") are ONE concept, never a Boolean split.
+_NOUN_BRIDGE = re.compile(
+    r"\b(?:transfers|payments?|logins?|card\s+payments?|MFS\s+cash-?outs?)"
+    r"\s+(?:and|or)\s+"
+    r"(?:logins?|transfers|MFS\s+cash-?outs?|card\s+payments?|"
+    r"bill\s+payments?)\b",
     re.IGNORECASE)
 
 
@@ -54,7 +69,7 @@ def _split_top(text: str, pattern: str) -> list[str]:
         stash.append(m.group(0))
         return f"\x00{len(stash) - 1}\x00"
 
-    guarded = _OR_BOUNDARY.sub(_blank, text)
+    guarded = _NOUN_BRIDGE.sub(_blank, _OR_BOUNDARY.sub(_blank, text))
     # word_pattern: does the pattern itself start with a word-boundary?
     word_pattern = re.compile(pattern).pattern.startswith("\\b")
     parts: list[str] = []
@@ -130,12 +145,41 @@ _leaf(
     _b_sim_swap)
 
 
+# --- shared comparison-boundary parsing (Rule Language §1.7) ---------------
+# Every numeric feature builder MUST derive its operator from the English
+# boundary wording instead of hardcoding gte (audit DEF-04).
+_BOUND_WORDS = [
+    (re.compile(r"\bat least\s+", re.I), "gte"),
+    (re.compile(r"\bno more than\s+", re.I), "lte"),
+    (re.compile(r"\bat most\s+", re.I), "lte"),
+    (re.compile(r"\bmore than\s+", re.I), "gt"),
+    (re.compile(r"\bless than\s+", re.I), "lt"),
+    (re.compile(r"\bfewer than\s+", re.I), "lt"),
+]
+
+
+def _bound_op(text: str, default: str = "gte") -> str:
+    """Operator from boundary wording; default when no boundary word
+    (a bare count 'N ...' reads as gte per §1.7 numeric conventions)."""
+    for rx, op in _BOUND_WORDS:
+        if rx.search(text):
+            return op
+    if re.search(r"(?P<n>\d+)\s+or more", text, re.I):
+        return "gte"
+    if re.search(r"(?P<n>\d+)\s+or less", text, re.I):
+        return "lte"
+    if re.search(r"(?P<n>\d+)\s+or fewer", text, re.I):
+        return "lte"
+    return default
+
+
 # --- failed logins: f.failed_logins_{N}m ----------------------------------
 def _b_failed_logins(m: re.Match) -> dict:
     n, w = int(m.group("n")), int(m.group("w"))
     if w not in (20, 30, 45, 60):
         raise CompilationError(f"failed_logins window {w} undefined")
-    return {"fact": f"f.failed_logins_{w}m", "op": "gte", "value": n}
+    return {"fact": f"f.failed_logins_{w}m",
+            "op": _bound_op(m.group(0)), "value": n}
 
 
 _leaf(
@@ -156,7 +200,8 @@ def _b_out_count(m: re.Match) -> dict:
     n, w = int(m.group("n")), int(m.group("w"))
     if w not in (10, 15, 20, 25, 30):
         raise CompilationError(f"out_count window {w} undefined")
-    return {"fact": f"f.out_count_{w}m", "op": "gte", "value": n}
+    return {"fact": f"f.out_count_{w}m",
+            "op": _bound_op(m.group(0)), "value": n}
 
 
 # Word order variants of the counted phrasing: "the account has already
@@ -196,7 +241,7 @@ def _b_card_txn(m: re.Match) -> dict:
     kw = f"f.card_txn_{w}m"
     if kw not in FEATURE_INDEX:
         raise CompilationError(f"card window {w} undefined")
-    return {"fact": kw, "op": "gte", "value": n}
+    return {"fact": kw, "op": _bound_op(m.group(0)), "value": n}
 
 
 _leaf(
@@ -219,12 +264,288 @@ def _try_counted_leaf(text: str) -> dict | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Historical-feature leaf recognisers (audit coverage block). Every builder
+# derives its operator from the English boundary wording via _bound_op().
+# Phrasings follow the official keyword-table descriptions (§2).
+# ---------------------------------------------------------------------------
+def _mk_count(keyword: str, windows: tuple[int, ...]):
+    def builder(m: re.Match) -> dict:
+        w = int(m.group("w"))
+        if w not in windows:
+            raise CompilationError(f"{keyword} window {w} undefined")
+        return {"fact": f"{keyword}_{w}m",
+                "op": _bound_op(m.group(0)), "value": int(m.group("n"))}
+    return builder
+
+
+def _mk_static(keyword: str):
+    def builder(m: re.Match) -> dict:
+        return {"fact": keyword,
+                "op": _bound_op(m.group(0)), "value": int(m.group("n"))}
+    return builder
+
+
+def _mk_static_money(keyword: str):
+    def builder(m: re.Match) -> dict:
+        return {"fact": keyword,
+                "op": _bound_op(m.group(0)), "value": int(m.group("n"))}
+    return builder
+
+
+_B = r"(?:at least\s+|at most\s+|no more than\s+|more than\s+|less than\s+|fewer than\s+)?"
+_N = r"(?P<n>\d+)\s*(?:or more|or less|or fewer)?\s*"
+_W = r"in the (?P<w>\d+) minutes? before(?:\s+this|\s+the)?(?:\s+one|\s+event)?(?:\s*\(both ends of the window included\))?"
+
+# f.agents_90m — different MFS agents among the earlier MFS cash-outs of
+# the same account; current counts if it qualifies.
+_leaf(
+    r"(?:at least\s+|at most\s+|more than\s+|fewer than\s+|no more than\s+)?"
+    r"(?P<n>\d+)\s*(?:or more\s+|or fewer\s+|or less\s+)?"
+    r"(?:different\s+)?MFS\s+agents?\s+"
+    r"(?:served|handled|appear(?:ed)?\s+in|among)\s+(?:the\s+)?"
+    r"(?:earlier\s+|previous\s+)?MFS\s+cash-?outs?\s+(?:\(MFS_CASHOUT\)\s+)?"
+    r"(?:of|from)\s+the\s+same\s+account\s+"
+    r"(?:whose\s+time\s+is\s+)?" + _W,
+    _mk_static("f.agents_90m"))
+
+# f.bills_20m — earlier bill payments of the same account.
+_leaf(
+    r"(?:(?:this|that|the)\s+(?:account|customer)\s+)?"
+    r"(?:(?:has\s+|have\s+|already\s+|previously\s+)*"
+    r"(?:made|did|paid)\s+)*"
+    r"(?:(?:has\s+|have\s+|already\s+|previously\s+)*)"
+    + _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:earlier\s+|previous\s+)?bill\s+payments?\s+"
+    r"(?:\(BILL_PAY\)\s+)?(?:of|from)\s+the\s+same\s+account\s+"
+    r"(?:whose\s+time\s+is\s+)?" + _W,
+    _mk_count("f.bills", (20,)))
+
+# f.card_30m / f.card_count_10m / f.card_cnt_5m — earlier card payments of
+# the same card.
+_leaf(
+    r"(?:(?:this|that|the)\s+card\s+)?"
+    r"(?:(?:was|has\s+been)\s+used\s+(?:for|in)\s+)?"
+    + _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:earlier\s+|previous\s+)?card\s+payments?\s+(?:\(CARD_TXN\)\s*)?"
+    r"(?:of|on)\s+the\s+same\s+card\s+(?:whose\s+time\s+is\s+)?" + _W,
+    _mk_count("f.card", (30,)))
+
+# f.card_cnt_5m
+_leaf(
+    r"(?:this|the)\s+card'?s?\s+(?:earlier\s+|previous\s+)?"
+    r"card\s+payments?\s+(?:of\s+the\s+same\s+card\s+)?"
+    r"in\s+the\s+5\s+minutes?\s+before(?:\s+this|\s+the)?(?:\s+one|\s+event)?\s+"
+    r"(?:number\s+|count\s+|are\s+)?" + _B +
+    r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?",
+    _mk_count("f.card_cnt", (5,)))
+
+# f.card_count_10m
+_leaf(
+    r"(?:(?:this|that|the)\s+card\s+)?"
+    r"(?:(?:was|has\s+been)\s+used\s+(?:for|in)\s+)?"
+    + _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:earlier\s+|previous\s+)?card\s+payments?\s+(?:\(CARD_TXN\)\s*)?"
+    r"(?:of|on|from)\s+the\s+same\s+card\s+"
+    r"(?:whose\s+time\s+is\s+)?in\s+the\s+10\s+minutes?\s+before"
+    r"(?:\s+this|\s+the)?(?:\s+event|\s+one|\s+card)?"
+    r"(?:\s+happened|(?:\s+occurred)?)?",
+    _mk_static("f.card_count_10m"))
+
+# f.card_max_{120,30}m — largest earlier card-payment amount of the same
+# card. 120m includes the current event; 30m does not.
+def _b_card_max(m: re.Match) -> dict:
+    w = int(m.group("w"))
+    kw = {120: "f.card_max_120m", 30: "f.card_max_30m"}.get(w)
+    if kw is None:
+        raise CompilationError(f"card_max window {w} undefined")
+    return {"fact": kw, "op": _bound_op(m.group(0)),
+            "value": int(m.group("n"))}
+
+
+_leaf(
+    r"(?:the\s+)?largest\s+(?:earlier\s+)?"
+    r"(?:card[- ]payment[s]?\s+amount|card\s+payment|amount|"
+    r"amount[s]?\s+of\s+(?:the\s+)?(?:earlier\s+)?card\s+payments)"
+    r"[\w\s]{0,50}?of\s+the\s+same\s+card\s+"
+    r"(?:whose\s+time\s+is\s+)?in\s+the\s+(?P<w>\d+)\s*minutes?\s+before"
+    r"(?:\s+this|\s+the|\s+one)?(?:\s+event|\s+payment|\s+card)?"
+    r"(?:\s*\(both ends of the window included\))?"
+    r"[^.]{0,60}?(?:is|was|at least|more than|no more than|exactly)?\s*"
+    r"(?P<n>\d+)\s*(?:Taka)?\s*(?:or more|or less)?",
+    _b_card_max)
+
+# f.cash_count_60m — earlier MFS cash-outs of the same customer.
+_leaf(
+    _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:earlier\s+|previous\s+)?MFS\s+cash-?outs\s+of\s+the\s+same\s+"
+    r"customer\s+" + _W,
+    _mk_static("f.cash_count_60m"))
+
+# f.cash_max_45m — largest earlier MFS cash-out amount of the same account.
+_leaf(
+    r"(?:the\s+)?largest\s+(?:earlier\s+|previous\s+)?"
+    r"(?:MFS\s+cash-?outs?\s+amount|amount\s+of\s+(?:the\s+)?(?:earlier\s+)?"
+    r"MFS\s+cash-?outs?|MFS\s+cash-?out)\s*(?:\(MFS_CASHOUT\)\s*)?"
+    r"(?:of|from)\s+the\s+same\s+account\s+"
+    r"(?:whose\s+time\s+is\s+)?in\s+the\s+(?P<w>45)\s*minutes?\s+before"
+    r"(?:\s+this|\s+the|\s+one)?(?:\s+event|\s+one)?"
+    r"[^.]{0,60}?(?:is|was|at\s+least|more\s+than|no\s+more\s+than)?\s*"
+    r"(?P<n>\d+)\s*(?:Taka)?\s*(?:or\s+more|or\s+less)?",
+    _mk_static_money("f.cash_max_45m"))
+
+# f.cashouts_10m — earlier MFS cash-outs of the same account.
+_leaf(
+    r"(?:(?:this|that|the)\s+(?:account|customer)\s+)?"
+    r"(?:(?:has\s+|have\s+|already\s+|previously\s+)*(?:made|did|took)\s+)*"
+    r"(?:(?:has\s+|have\s+|already\s+|previously\s+)*)"
+    + _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:earlier\s+|previous\s+)?MFS\s+cash-?outs?\s+(?:\(MFS_CASHOUT\)\s*)?"
+    r"(?:of|from)\s+the\s+same\s+account\s+(?:whose\s+time\s+is\s+)?" + _W,
+    _mk_count("f.cashouts", (10,)))
+
+# f.cp_senders_30m — different sending accounts of the earlier transfers
+# to this payee; current counts.
+_leaf(
+    r"(?:at least\s+)?(?P<n>\d+)\s*(?:or more\s+|or less\s+)?different\s+"
+    r"(?:sending\s+|sender\s+|paying\s+)?accounts?\s+(?:have\s+)?sent\s+"
+    r"(?:the\s+)?(?:earlier\s+)?transfers?\s+to\s+this\s+payee\s+" + _W,
+    _mk_static("f.cp_senders_30m"))
+
+# f.cust_amt_60m — total of the earlier transfers and logins of the same
+# customer.
+_leaf(
+    r"(?:the\s+)?(?:total|sum)(?:\s+amount)?\s+of\s+the\s+(?:earlier\s+|"
+    r"previous\s+)?(?:transfers\s+and\s+logins|logins\s+and\s+transfers|"
+    r"transfers\s+or\s+logins)\s+(?:\(TRANSFER\)[^)]{0,20})?\s*"
+    r"(?:of|from)\s+the\s+same\s+customer\s+"
+    r"(?:whose\s+time\s+is\s+)?in\s+the\s+(?P<w>\d+)\s*minutes?\s+before"
+    r"(?:\s+this|\s+the)?(?:\s+event|\s+one)?[^.]{0,40}?"
+    r"(?:is|was|reaches?|amounts?\s+to)\s+(?P<n>\d+)\s*(?:Taka)?\s*"
+    r"(?:or more|or less)?",
+    _mk_static_money("f.cust_amt_60m"))
+
+# f.dev_big_60m — transfers or MFS cash-outs of the same device whose
+# amount is at least 10000 Taka.
+_leaf(
+    _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:transfers\s+or\s+MFS\s+cash-?outs|MFS\s+cash-?outs\s+or\s+transfers|"
+    r"outgoing\s+payments)\s+of\s+the\s+same\s+device\s+whose\s+"
+    r"(?:event\s+)?amount\s+is\s+(?:at least\s+)?\d+\s*(?:Taka)?\s*" + _W,
+    _mk_static("f.dev_big_60m"))
+
+# f.dev_fail_30m — earlier failed logins of the same device.
+_leaf(
+    _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:earlier\s+|previous\s+)?failed\s+logins?\s+of\s+the\s+same\s+device\s+" + _W,
+    _mk_static("f.dev_fail_30m"))
+
+# f.dev_people_60m — different customers of the earlier logins or transfers
+# of the same device.
+_leaf(
+    r"(?:at least\s+)?(?P<n>\d+)\s*(?:or more\s+|or less\s+)?different\s+"
+    r"customers?\s+(?:have\s+)?(?:logged\s+in|made\s+transfers?)\s+(?:on|of|"
+    r"from)\s+the\s+same\s+device\s+" + _W,
+    _mk_static("f.dev_people_60m"))
+
+# f.devices_60m — different devices of the earlier logins of this customer.
+_leaf(
+    r"(?:at least\s+)?(?P<n>\d+)\s*(?:or more\s+|or less\s+)?different\s+"
+    r"devices?\s+(?:(?:have|were)\s+)?(?:been\s+)?(?:used\s+for\s+)?"
+    r"(?:the\s+)?(?:earlier\s+|previous\s+)?"
+    r"(?:logins?\s+of|logins?\s+from)\s+(?:this|the)\s+customer\s+"
+    r"(?:whose\s+time\s+is\s+)?" + _W,
+    _mk_static("f.devices_60m"))
+
+# f.failed_25m — earlier failed logins of this customer.
+_leaf(
+    _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:earlier\s+|previous\s+)?failed\s+logins?\s+of\s+(?:this|the)\s+customer\s+"
+    r"in\s+the\s+25\s+minutes?\s+before",
+    _mk_static("f.failed_25m"))
+
+# f.out_cnt_60m — outgoing payments of the same account, 60 min.
+_leaf(
+    _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:outgoing\s+)?payments?\s+of\s+the\s+same\s+account\s+in\s+the\s+60\s+"
+    r"minutes?\s+before",
+    _mk_static("f.out_cnt_60m"))
+
+# f.out_new_sum_90m — total of earlier transfers of the same account to
+# payees that were never paid before.
+_leaf(
+    r"(?:the\s+)?(?:total|sum)\s+of\s+(?:the\s+)?(?:earlier\s+)?transfers?\s+"
+    r"of\s+the\s+same\s+account\s+to\s+(?:payees?|new\s+payees?)\s+"
+    r"(?:this\s+customer\s+)?(?:has\s+|have\s+)?never\s+(?:been\s+)?paid\s+"
+    r"before\s+(?:whose\s+time\s+is\s+)?in\s+the\s+(?P<w>\d+)\s*minutes?\s+"
+    r"before[^.]{0,40}?(?P<n>\d+)",
+    _mk_static_money("f.out_new_sum_90m"))
+
+# f.out_sum_30m_inc — total of outgoing payments including this one.
+_leaf(
+    r"(?:the\s+)?(?:total|sum)\s+of\s+(?:the\s+)?outgoing\s+payments?\s+"
+    r"(?:\([^)]*\))?\s*(?:of|from)\s+the\s+same\s+account\s+"
+    r"(?:whose\s+time\s+is\s+)?in\s+the\s+(?P<w>\d+)\s*minutes?\s+before"
+    r"(?:\s+this|\s+the)?(?:\s+one|\s+event)?"
+    r"(?:,?\s*including\s+this\s+one)?[^.]{0,30}?(?:is|was|reaches?)\s+"
+    r"(?P<n>\d+)\s*(?:Taka)?",
+    _mk_static_money("f.out_sum_30m_inc"))
+
+# f.payers_60m — different payees of the earlier transfers of this account.
+_leaf(
+    r"(?:at least\s+)?(?P<n>\d+)\s*(?:or more\s+|or less\s+)?different\s+"
+    r"payees?\s+(?:were\s+)?paid\s+by\s+(?:this|the)\s+(?:account|customer)\s+" + _W,
+    _mk_static("f.payers_60m"))
+
+# f.senders_15m — different sending customers of the earlier transfers of
+# this payee account.
+_leaf(
+    r"(?:at least\s+)?(?P<n>\d+)\s*(?:or more\s+|or less\s+)?different\s+"
+    r"(?:sending\s+customers|senders)\s+(?:have\s+)?(?:sent|paid)\s+"
+    r"(?:money\s+)?(?:to|into)\s+this\s+(?:payee\s+)?account\s+" + _W,
+    _mk_static("f.senders_15m"))
+
+# f.senders_to_cp_60m — different sending customers of the earlier
+# transfers to this payee.
+_leaf(
+    r"(?:at least\s+)?(?P<n>\d+)\s*(?:or more\s+|or less\s+)?different\s+"
+    r"(?:sending\s+customers|senders)\s+(?:have\s+)?(?:sent|paid)\s+"
+    r"(?:money\s+)?to\s+this\s+payee\s+" + _W,
+    _mk_static("f.senders_to_cp_60m"))
+
+# f.small_card_10m — earlier card payments of the same card of at most 100
+# Taka each.
+_leaf(
+    r"(?:(?:this|that|the)\s+card\s+)?"
+    r"(?:(?:was|has\s+been)\s+used\s+(?:for|in)\s+)?"
+    + _B + r"(?P<n>\d+)\s*(?:or more\s+|or less\s+)?"
+    r"(?:earlier\s+|previous\s+)?card\s+payments?\s+"
+    r"(?:\(CARD_TXN\)\s*)?"
+    r"(?:of|with)\s+(?:at\s+most\s+|no\s+more\s+than\s+)?"
+    r"(?:up\s+to\s+)?(?:the\s+)?(?:first\s+)?"
+    r"(?P<amt>\d+)\s*(?:Taka|taka)?\s*(?:each|or\s+less)?\s+"
+    r"(?:of\s+the\s+same\s+card\s+|on\s+the\s+same\s+card\s+)?"
+    r"(?:whose\s+(?:event\.)?amount\s+is\s+at\s+most\s+\d+\s*)?"
+    r"(?:whose\s+time\s+is\s+)?" + _W,
+    _mk_static("f.small_card_10m"))
+
+# f.tr_max_60m — largest earlier transfer amount of the same account.
+_leaf(
+    r"(?:the\s+)?largest\s+(?:earlier\s+)?(?:transfer|amount)[\w\s]{0,50}"
+    r"of\s+the\s+same\s+account\s+(?:whose\s+time\s+is\s+)?in\s+the\s+"
+    r"(?P<w>\d+)\s*minutes?\s+before"
+    r"(?:\s+this|\s+the|\s+one)?(?:\s+event|\s+payment)?"
+    r"[^.]{0,40}?(?P<n>\d+)\s*(?:Taka)?\s*(?:or more|or less)?",
+    _mk_static_money("f.tr_max_60m"))
+
+
 # --- out-sum: f.out_sum_{N}m ----------------------------------------------
 def _b_out_sum(m: re.Match) -> dict:
     n, w = int(m.group("n")), int(m.group("w"))
     if w not in (15, 30, 60, 90):
         raise CompilationError(f"out_sum window {w} undefined")
-    return {"fact": f"f.out_sum_{w}m", "op": "gte", "value": n}
+    return {"fact": f"f.out_sum_{w}m",
+            "op": _bound_op(m.group(0)), "value": n}
 
 
 _leaf(
@@ -257,7 +578,23 @@ def _b_amount(m: re.Match) -> dict:
 
 
 def _try_amount_leaf(text: str) -> dict | None:
+    """The CURRENT payment amount only (audit DEF-03).
+
+    Phrases about the monthly-average amount, the amount as a percentage
+    of the monthly average, or historical amount aggregates have their
+    own recognisers (registered as _leaf specialists before this generic
+    fallback runs) and must never be captured here."""
     if not re.search(r"\bamount\b", text, re.IGNORECASE):
+        return None
+    # Exclude percentage-of-monthly-average and average-monthly phrases.
+    if re.search(r"\bpercentage\b|\bpercent\b", text, re.IGNORECASE):
+        return None
+    if re.search(r"\baverage monthly outgoing\b", text, re.IGNORECASE):
+        return None
+    # Exclude historical aggregates ("largest earlier ...", "total of the
+    # earlier ...", "total amount of the earlier...").
+    if re.search(r"\bearlier\b|\bprevious\b|\blargest\b|\btotal\b|\bmaximum\b",
+                 text, re.IGNORECASE):
         return None
     for pat, op in _BOUNDARY_TABLE:
         m = re.search(pat, text, re.IGNORECASE)
@@ -267,6 +604,45 @@ def _try_amount_leaf(text: str) -> dict | None:
                 return {"fact": "event.amount", "op": op, "value": v}
     return None
 
+
+# --- geo_is_home (whole leaf) ----------------------------------------------
+_GEO_HOME = re.compile(
+    r"(?:the\s+)?(?:geo|place|location)\s+(?:is|was)\s+(?:the\s+)?"
+    r"customer'?s?\s+(?:home|usual place|home geo|home city or district)",
+    re.IGNORECASE)
+
+
+def _try_geo_home(text: str) -> dict | None:
+    if _GEO_HOME.fullmatch(text):
+        return {"fact": "txn.geo_is_home", "op": "eq", "value": True}
+    return None
+
+
+# --- failed_25m: earlier failed logins of this customer -------------------
+_leaf(
+    r"(?:at least\s+|at most\s+|more than\s+|fewer than\s+|"
+    r"no more than\s+)?(?P<n>\d+)\s*(?:or more\s+|or less\s+|"
+    r"or fewer\s+)?(?:earlier\s+|previous\s+)?failed\s+logins?\s+"
+    r"(?:of|from)\s+(?:this|the)\s+customer\s+"
+    r"(?:whose\s+time\s+is\s+)?in\s+the\s+25\s+minutes?\s+before"
+    r"(?:\s+this|\s+the)?(?:\s+event|\s+one)?"
+    r"(?:\s+happened|\s+occurred|\s+took\s+place)?"
+    r"(?:\s*\(both ends of the window included\))?",
+    _mk_static("f.failed_25m"))
+
+# --- out_sum with Taka-first wording ---------------------------------------
+# "this account has made at least 2000 Taka of outgoing payments in the
+# 15 minutes before"
+_leaf(
+    r"(?:(?:this|that|the)\s+)?(?:account|customer)\s+"
+    r"(?:(?:has|have)\s+)?(?:already\s+)?(?:made|sent|spent)\s+"
+    r"(?:(?:at least|more than|no more than)\s+)?(?P<n>\d+)\s*(?:Taka"
+    r"|taka)?\s*(?:or more|or less)?\s+"
+    r"(?:of|in)\s+(?:outgoing\s+)?payments?\s*(?:\([^)]*\))?\s*"
+    r"(?:of\s+the\s+same\s+account\s+)?"
+    r"(?:whose\s+time\s+is\s+)?in\s+the\s+(?P<w>\d+)\s*minutes?"
+    r"\s+before",
+    _mk_count("f.out_sum", (15, 30, 60, 90)))
 
 # --- is_new ----------------------------------------------------------------
 _ISNEW = [
@@ -424,6 +800,28 @@ FACT_PHRASES: list[tuple[str, str]] = [
      r"change\b", "f.new_device"),
 
     # ---- event-field plain names (the desk's names from §2) ----------------
+    (r"\bthe event'?s? type\b", "event.type"),
+    (r"\bthe (?:event'?s? )?type of (?:this|the) event\b", "event.type"),
+    (r"\bthe account\b", "event.account_id"),
+    (r"\bthe customer'?s? id\b", "event.customer.id"),
+    (r"\bthe customer'?s? (?:usual )?home geo\b",
+     "event.customer.home_geo"),
+    (r"\bthe (?:geo|place|location) of (?:this|the) event\b",
+     "event.geo"),
+    (r"\bthe entry mode\b", "event.entry_mode"),
+    (r"\bthe method\b", "event.method"),
+    (r"\bthe (?:old|previous) device\b", "event.old_device_id"),
+    (r"\bthe new device\b", "event.new_device_id"),
+    (r"\bthe merchant'?s? id\b", "event.merchant.id"),
+    (r"\bthe beneficiary'?s? account\b", "event.beneficiary.account_id"),
+    (r"\bthe beneficiary'?s? bank\b", "event.beneficiary.bank"),
+    (r"\bthe beneficiary'?s? name\b", "event.beneficiary.name"),
+    (r"\bthe counterparty'?s? first seen\b",
+     "event.counterparty.first_seen"),
+    (r"\bthe verdict'?s? referenced sequence number\b", "event.ref_seq"),
+    (r"\bthe verdict\b", "event.verdict"),
+    (r"\bthe hour (?:a clock in Dhaka showed|shown in Dhaka|in Dhaka)"
+     r"(?:\s+when)?(?:\s+the\s+event)?\s+happened\b", "txn.hour"),
     (r"\bthe payee (?:is|was) new\b", "counterparty.is_new"),
     (r"\bthe payee being new\b", "counterparty.is_new"),
     (r"\bthe (?:amount|payment amount)\b", "event.amount"),
@@ -650,6 +1048,35 @@ class Compiler:
                       lambda m: stash[int(m.group(1))], s)
 
     def _parse_bool_expr(self, text: str) -> dict:
+        # Whole-leaf specialists FIRST (audit DEF-03): a specialist that
+        # fullmatches the entire clause must win over any boolean split —
+        # otherwise "transfers or MFS cash-outs of the same device whose
+        # amount is ..." is torn into a false any-group before its leaf
+        # recogniser ever sees it.
+        clause = _norm(text).strip(" .,;")
+        for rx, builder in _LEAF_RULES:
+            m = rx.fullmatch(clause)
+            if m:
+                return builder(m)
+        # Sub-clause specialist: some specialists tolerate a trailing
+        # clause ("..., including this one", "happened"); let a specialist
+        # claim the clause when it fullmatches a PREFIX of it.
+        for rx, builder in _LEAF_RULES:
+            m = rx.fullmatch(clause)
+            if not m:
+                m = rx.match(clause)
+                if m and m.end() < len(clause):
+                    tail = clause[m.end():].lstrip(" ,")
+                    # Only a benign tail is allowed to be swallowed:
+                    # participles/complements, not new boolean clauses.
+                    if re.fullmatch(
+                            r"(?:including this one[.,]?|excluding this one"
+                            r"[.,]?|happened[.,]?|occurred[.,]?|took place"
+                            r"[.,]?|so far[.,]?|tonight[.,]?|"
+                            r"both ends of the window included[.,]?|"
+                            r"counted[.,]?|not counting this one[.,]?)",
+                            tail, re.IGNORECASE):
+                        return builder(m)
         m = re.match(r"^it is not the case that\b", text, re.IGNORECASE)
         if m:
             return {"not": self._parse_group(text[m.end():].strip(" ,."))}
@@ -706,6 +1133,9 @@ class Compiler:
         leaf = _try_isnew(text)
         if leaf is not None:
             return leaf
+        leaf = _try_geo_home(text)
+        if leaf is not None:
+            return leaf
         leaf = _try_fraudster(text)
         if leaf is not None:
             return leaf
@@ -752,6 +1182,15 @@ class Compiler:
                 # strip a trailing "Taka" left in the phrase
                 phrase = re.sub(r"\bTaka\b", " ", phrase,
                                 flags=re.IGNORECASE)
+                # "N minutes have passed since X" → "N minutes since X"
+                phrase = re.sub(r"minutes?\s+have\s+passed\s+since",
+                                "minutes since", phrase,
+                                flags=re.IGNORECASE)
+                phrase = re.sub(r"minutes?\s+that\s+(?:had|have)\s+"
+                                r"passed\s+since", "minutes since",
+                                phrase, flags=re.IGNORECASE)
+                phrase = re.sub(r"days?\s+have\s+passed\s+since",
+                                "days since", phrase, flags=re.IGNORECASE)
                 fact = self._resolve_fact_keyword(phrase)
                 return {"fact": fact, "op": op, "value": v}
         # neq
@@ -780,6 +1219,12 @@ class Compiler:
         raise CompilationError(f"unrecognised leaf: {text!r}")
 
     def _resolve_fact_keyword(self, phrase: str) -> str:
+        """Resolve a fact phrase to its keyword.
+
+        An unknown fact is NOT a compilation failure (Rule Language
+        §1.6 item 5: "Anything the keyword table does not define counts
+        as missing"). We mint an internal identifier that evaluates as
+        a missing fact but preserves the leaf's structure."""
         phrase = _norm(phrase).strip(" ,.;:'\"")
         if not phrase:
             raise CompilationError("empty fact phrase")
@@ -796,7 +1241,13 @@ class Compiler:
                 best = (len(m.group(0)), kw2)
         if best:
             return best[1]
-        raise CompilationError(f"unrecognised fact phrase: {phrase!r}")
+        # Unknown fact: internal identifier, evaluates as missing.
+        # Strip trailing copulas left by the boundary split ("... is").
+        clean = re.sub(r"\s+(?:is|was|are|were|has|have|had|equals?)$",
+                       "", phrase, flags=re.IGNORECASE).strip() or phrase
+        key = f"__unknown.{clean.lower()}"
+        UNKNOWN_FACTS.setdefault(key, phrase)
+        return key
 
     def _scalar_value(self, text: str) -> Any:
         text = text.strip(" ,.;:")

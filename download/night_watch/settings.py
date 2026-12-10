@@ -12,6 +12,10 @@ class Settings:
         self.port: int = int(os.environ.get("PORT", os.environ.get("NW_PORT", "8000")))
         # Single process, single worker: in-memory state must not fork.
         self.log_level: str = os.environ.get("NW_LOG_LEVEL", "info")
+        # Debug endpoints (session report) OFF unless explicitly enabled:
+        # the grader never needs them and they expose internal balances.
+        self.debug_endpoints: bool = os.environ.get(
+            "NW_DEBUG_ENDPOINTS", "0") in ("1", "true", "True")
 
 
 settings = Settings()

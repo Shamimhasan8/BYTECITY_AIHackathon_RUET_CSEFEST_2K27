@@ -1,0 +1,11 @@
+.gh_token
+upload/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
