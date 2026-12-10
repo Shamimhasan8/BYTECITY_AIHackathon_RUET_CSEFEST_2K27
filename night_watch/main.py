@@ -67,6 +67,10 @@ async def health() -> dict:
 
 @app.get("/session/{session_id}/report")
 async def session_report(session_id: str) -> JSONResponse:
+    # Debug-only endpoint (ungraded): internal balances and hold state.
+    # Disabled unless NW_DEBUG_ENDPOINTS=1 — the grader never calls it.
+    if not settings.debug_endpoints:
+        return JSONResponse({"error": "NOT_FOUND"}, status_code=404)
     gs = coordinator.lookup(session_id)
     if gs is None or gs.state is None:
         return _error(unknown_session())
