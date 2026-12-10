@@ -14,6 +14,7 @@ import json
 from typing import Any
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from .coordinator import Coordinator
@@ -33,9 +34,11 @@ async def _handle_event(request: Request) -> JSONResponse:
         return _error(malformed_json())
     if not isinstance(ev, dict):
         return _error(malformed_json())
+    # submit() blocks (session locks, gap waits) — run it in the
+    # threadpool so the event loop stays free for other requests.
     try:
         validate_envelope(ev)
-        response = coordinator.submit(ev)
+        response = await run_in_threadpool(coordinator.submit, ev)
     except ApiError as e:
         return _error(e)
     # 422 marker from a failed SESSION_START/RULES_UPDATE compilation.
