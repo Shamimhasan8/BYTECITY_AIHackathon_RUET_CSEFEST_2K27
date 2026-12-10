@@ -181,8 +181,8 @@ def main() -> int:
     check("A seq3 mule decline",
           (b["decision"], b["reason_codes"], b["matched_rules"],
            b["balance_after"]),
-          ("DECLINE", ["MULE_ACTIVITY"], ["R-MULE-01", "R-CARD-01"],
-           60000))
+          ("DECLINE", ["MULE_ACTIVITY", "CARD_TESTING"],
+           ["R-MULE-01", "R-CARD-01"], 60000))
     # seq4 transfer 60000 > balance 60000? No: equal → funds check is
     # 'balance < amount' → 60000 < 60000 is False → rules run: 60000 ≥
     # 20000 → R-MULE-01 again DECLINE
@@ -537,13 +537,15 @@ def main() -> int:
     # Scenario K — untranslatable rule → 422, night continues with default
     # =====================================================================
     sid = "S-K"
+    # §1.6 item 5: an undefined risk score reads a MISSING fact (rule
+    # compiles, never matches) — NOT a 422. True 422 needs untranslatable
+    # structure (gibberish).
     rules_bad = {"version": "V-K", "default": {"decision": "APPROVE",
                                                "reason": "NONE"},
                  "rules": [
                      {"id": "R-BAD-01", "priority": 10, "enabled": True,
-                      "text": "If the customer's risk score is at least "
-                              "700, decline it as mule activity, and keep "
-                      "checking the rest."}]}
+                      "text": "Blorpsnarf the wobbling frumious "
+                              "bandersnatch, callooh callay."}]}
     r = client.post("/decide", json=session_start(
         sid, 1, rules_bad,
         [{"account_id": "A-1", "customer_id": "C-1", "balance": 5000}]))

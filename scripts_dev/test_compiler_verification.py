@@ -54,6 +54,14 @@ def expect_ast(name: str, text: str, want_when: dict, want_then: dict,
               f"(want {want_then} {want_stop})")
 
 
+def expect(name: str, got, want) -> None:
+    if got != want:
+        FAILURES.append(f"{name}: got {got!r}, want {want!r}")
+        print(f"FAIL {name}: got {got!r}, want {want!r}")
+    else:
+        print(f"ok   {name}")
+
+
 def expect_fail(name: str, text: str) -> None:
     try:
         compile_text(text)
@@ -308,16 +316,30 @@ def run() -> None:
         {"fact": "event.success", "op": "eq", "value": False},
         {"decision": "APPROVE", "reason": "NONE"}, False)
 
-    # ---- rejections (the 422 path) -----------------------------------------
-    expect_fail("unknown fact (risk score)",
-                "If the customer's risk score is at least 700, decline it "
-                "as mule activity, and keep checking the rest.")
-    expect_fail("undefined window",
-                "If this account already made at least 1 outgoing payment "
-                "(transfers, MFS cash-outs, card payments or bill "
-                "payments) in the 40 minutes before this one, hold it for "
-                "the analysts as mule activity, and keep checking the "
-                "rest.")
+    # ---- undefined facts: NOT compilation failures (§1.6 item 5) --------
+    # An undefined risk score reads a MISSING fact: the leaf is false for
+    # every operator except is_missing; a surrounding not flips it.
+    expect_ast(
+        "undefined fact (risk score) compiles",
+        "If the customer's risk score is at least 700, decline it "
+        "as mule activity, and keep checking the rest.",
+        {"fact": "__unknown.the customer's risk score", "op": "gte",
+         "value": 700},
+        {"decision": "DECLINE", "reason": "MULE_ACTIVITY"}, False)
+    # the minted unknown fact evaluates as missing
+    un = compile_text(
+        "If the customer's risk score is at least 700, decline it as "
+        "mule activity, and keep checking the rest.")
+    expect("undefined fact evaluates as missing (leaf false)",
+           eval_condition(un.when, {}, set()), False)
+    neg = compile_text(
+        "If it is not the case that the customer's risk score is at "
+        "least 700, approve it with no fraud reason, and keep checking "
+        "the rest.")
+    expect("not(unknown >= 700) is TRUE (missing flips via not)",
+           eval_condition(neg.when, {}, set()), True)
+
+    # ---- rejections (the genuine 422 path) ------------------------------
     expect_fail("no decision word",
                 "If the amount is at least 100 Taka, then it is blocked.")
     expect_fail("gibberish",

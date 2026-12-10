@@ -30,6 +30,11 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+# Undefined facts minted by the compiler (Rule Language §1.6 item 5).
+# They evaluate as missing; never surface in response facts.
+UNKNOWN_FACTS: dict[str, str] = {}
+
+
 # ---------------------------------------------------------------------------
 # Boundary phrases ("X or less", "is missing or null") must never be split
 # as disjunctions.
@@ -780,6 +785,12 @@ class Compiler:
         raise CompilationError(f"unrecognised leaf: {text!r}")
 
     def _resolve_fact_keyword(self, phrase: str) -> str:
+        """Resolve a fact phrase to its keyword.
+
+        An unknown fact is NOT a compilation failure (Rule Language
+        §1.6 item 5: "Anything the keyword table does not define counts
+        as missing"). We mint an internal identifier that evaluates as
+        a missing fact but preserves the leaf's structure."""
         phrase = _norm(phrase).strip(" ,.;:'\"")
         if not phrase:
             raise CompilationError("empty fact phrase")
@@ -796,7 +807,13 @@ class Compiler:
                 best = (len(m.group(0)), kw2)
         if best:
             return best[1]
-        raise CompilationError(f"unrecognised fact phrase: {phrase!r}")
+        # Unknown fact: internal identifier, evaluates as missing.
+        # Strip trailing copulas left by the boundary split ("... is").
+        clean = re.sub(r"\s+(?:is|was|are|were|has|have|had|equals?)$",
+                       "", phrase, flags=re.IGNORECASE).strip() or phrase
+        key = f"__unknown.{clean.lower()}"
+        UNKNOWN_FACTS.setdefault(key, phrase)
+        return key
 
     def _scalar_value(self, text: str) -> Any:
         text = text.strip(" ,.;:")
