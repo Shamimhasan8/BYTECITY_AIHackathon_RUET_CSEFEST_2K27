@@ -88,7 +88,15 @@ class FactContext:
         if name in self.cache:
             return self.cache[name]
         if name.startswith("event."):
-            v = get_path(self.ev, name[6:])
+            # Schema-aware access (Rule Language §1.4): a fact that does not
+            # apply to this event type is MISSING, even if a stray property
+            # of that name is present in the payload (e.g. merchant.category
+            # on a TRANSFER). Unlisted payload properties never affect
+            # official facts.
+            if not self._applies(name[6:]):
+                v = MISSING
+            else:
+                v = get_path(self.ev, name[6:])
         elif name in BUILTIN_FACTS:
             v = self._builtin(name)
         elif name in FEATURES:
@@ -97,6 +105,58 @@ class FactContext:
             v = MISSING
         self.cache[name] = v
         return v
+
+    # ---- event-field applicability (official keyword table, §2)
+    _ANY_TYPE = None  # applies to every event type
+
+    FIELD_TYPES = {
+        # "The event type" and customer block: any type
+        "type": _ANY_TYPE, "customer": _ANY_TYPE,
+        # money events (both directions)
+        "amount": ("TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY",
+                   "SALARY_CREDIT", "REMITTANCE_IN"),
+        "account_id": ("TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY",
+                       "SALARY_CREDIT", "REMITTANCE_IN"),
+        # transfer, MFS cash-out, login
+        "geo": ("TRANSFER", "MFS_CASHOUT", "LOGIN"),
+        # transfer, login, password reset
+        "device_id": ("TRANSFER", "LOGIN", "PASSWORD_RESET"),
+        "rail": ("TRANSFER",),
+        "memo": ("TRANSFER", "MFS_CASHOUT"),
+        "counterparty": ("TRANSFER",),
+        "agent_id": ("MFS_CASHOUT",),
+        "card_id": ("CARD_TXN",),
+        "merchant": ("CARD_TXN",),
+        "entry_mode": ("CARD_TXN",),
+        "biller_category": ("BILL_PAY",),
+        "source": ("SALARY_CREDIT",),
+        "source_country": ("REMITTANCE_IN",),
+        "success": ("LOGIN",),
+        "old_device_id": ("DEVICE_CHANGE",),
+        "new_device_id": ("DEVICE_CHANGE",),
+        "method": ("PASSWORD_RESET",),
+        "beneficiary": ("BENEFICIARY_ADD",),
+        "ref_seq": ("ANALYST_VERDICT",),
+        "verdict": ("ANALYST_VERDICT",),
+        "customer.id": _ANY_TYPE,
+        "customer.segment": _ANY_TYPE, "customer.age_band": _ANY_TYPE,
+        "customer.account_age_days": _ANY_TYPE,
+        "customer.last_active_days": _ANY_TYPE,
+        "customer.avg_monthly_out": _ANY_TYPE,
+        "customer.home_geo": _ANY_TYPE,
+    }
+
+    def _applies(self, leaf):
+        """leaf: dotted path relative to the event, e.g. 'merchant.category'."""
+        top = leaf.split(".")[0]
+        allowed = self.FIELD_TYPES.get(top)
+        if allowed is self._ANY_TYPE:
+            return True
+        if allowed is None:
+            # not in the official table (e.g. 'sim' on SIM_SWAP): the
+            # keyword table does not define it, so it stays missing.
+            return False
+        return self.ev["type"] in allowed
 
     # ---- built-ins
     def _builtin(self, name):

@@ -89,8 +89,15 @@ class Session:
                     try:
                         status, body = await self.process(entry.ev)
                     except Exception:  # never let one event kill the night
+                        # Truthful internal-error reporting (§10 audit): the
+                        # event's processing did NOT complete, so never
+                        # answer a false 200 ACK. The failed seq IS pinned
+                        # (idempotent replay of the same truthful 500), and
+                        # because the response is an error, no money
+                        # effect is claimed — replays never re-run partial
+                        # processing.
                         log.exception("process failed seq=%s", seq)
-                        status, body = 200, dict(ACK)
+                        status, body = 500, {"error": "INTERNAL_ERROR"}
                     self.done[seq] = (entry.canon, status, body)
                     del self.inflight[seq]
                     if not entry.fut.done():
