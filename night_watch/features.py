@@ -273,8 +273,8 @@ FEATURES: list[Feature] = [
                  False),
     # f.dev_big_60m — transfers or MFS cash-outs of same device with
     # amount >= 10000, 60 min.
-    _count("f.dev_big_60m", ("TRANSFER", "MFS_CASHOUT"), "device_id", 60,
-           False),
+    Feature("f.dev_big_60m", None, ("TRANSFER", "MFS_CASHOUT"), "device_id",
+            60, False, "count_filter"),
     # f.dev_fail_30m — earlier logins of same device with success == false.
     Feature("f.dev_fail_30m", None, ("LOGIN",), "device_id", 30, False,
             "count_filter"),
@@ -371,6 +371,10 @@ FEATURES.extend([
 def _feature_filter(keyword: str) -> tuple[tuple[str, ...], str, int | None,
                                             Any, Callable | None]:
     m = {
+        "f.dev_big_60m": (("TRANSFER", "MFS_CASHOUT"), "device_id", 60,
+                          lambda e: isinstance(e.get("amount"), int)
+                          and not isinstance(e.get("amount"), bool)
+                          and e.get("amount") >= 10000, False),
         "f.dev_fail_30m": (("LOGIN",), "device_id", 30,
                             lambda e: e.get("success") is False, False),
         "f.failed_25m": (("LOGIN",), "customer.id", 25,
