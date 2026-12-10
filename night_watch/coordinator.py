@@ -46,7 +46,9 @@ class Coordinator:
         """Process one validated event under its session lock.
 
         Attaches the parsed event time (__ts) once; every downstream stage
-        (features, facts, history) relies on it.
+        (features, facts, history) relies on it. The lock is held only
+        for state transitions; a gap wait RELEASES it (cond.wait) so the
+        missing event's own request can enter meanwhile.
         """
         session_id = ev["session_id"]
         gs = self.get_or_create(session_id)
@@ -64,15 +66,24 @@ class Coordinator:
         # SESSION_START: allowed only for a session with no state yet.
         if ev["type"] == "SESSION_START":
             if gs.started:
-                # already started: same seq → idempotent replay
+                # already started: same seq + same payload → idempotent
+                # replay; a different payload is a 409.
                 if seq in state.responses:
+                    stored = state.stored_payloads.get(seq)
+                    if stored is not None and _payload_of(ev) != stored:
+                        raise ApiError(409, "PAYLOAD_MISMATCH")
                     return state.responses[seq]
-                raise ApiError(400, "PAYLOAD_MISMATCH")
+                raise ApiError(409, "PAYLOAD_MISMATCH")
             return gs.handle_session_start(ev)
 
         # Any other event for an unstarted session is unknown.
         if not gs.started:
             raise unknown_session()
+
+        # Type-specific validation BEFORE the ordering gates: an invalid
+        # event changes no state and does not take its seq's turn (§8.4),
+        # so it must not consume a gap-skip or advance the ordering.
+        validate_event(ev, account_ids=frozenset(state.accounts))
 
         # Duplicate seq: replay stored response (idempotency).
         if seq in state.responses:
@@ -81,12 +92,8 @@ class Coordinator:
                 raise ApiError(409, "PAYLOAD_MISMATCH")
             return state.responses[seq]
 
-        # Ordering: a seq we have already applied or given up on is stale,
-        # unless the hole was skipped by the gap timeout (then the late
-        # event still applies — its hole was already marked).
-        if seq < state.next_expected_seq and seq <= state.skipped_up_to:
-            # The hole for this seq was skipped: apply now, out of order.
-            return gs.apply(ev)
+        # Ordering: an event that arrives after the night has already
+        # moved past its seq (applied OR given up on) is stale (§8.4).
         if seq < state.next_expected_seq or seq < gs.highest_applied:
             raise stale_seq()
 
@@ -94,41 +101,63 @@ class Coordinator:
         if seq > state.next_expected_seq:
             return self._handle_gap(gs, ev)
 
-        return gs.apply(ev)
+        # Our turn: apply, then wake every parked waiter. gs.cond shares
+        # gs.lock, which we already hold — notify without re-acquiring.
+        response = gs.apply(ev)
+        state.next_expected_seq = seq + 1
+        gs.cond.notify_all()
+        return response
 
     def _handle_gap(self, gs: "_GuardedSession", ev: dict) -> dict:
         """A hole exists at next_expected_seq; ev (a later seq) is parked.
 
-        Wait up to gap_timeout_ms. If the missing event is delivered from
-        another thread, its own submit() call cannot take the lock (we hold
-        it), so we poll the waiting map for it. On timeout, give up on the
-        hole: mark it skipped, advance next_expected, then apply parked
-        events in seq order — the parked event of THIS call last.
+        Called under gs.lock; gs.cond shares that lock, so cond.wait
+        RELEASES the lock while we wait (§6.2: a wave is staggered up to
+        100 ms; the missing event's own request must be able to enter and
+        take its turn). We wake whenever the ordering advances, until our
+        turn comes — or the gap timeout gives up on the hole and every
+        parked event applies in seq order.
         """
         state = gs.state
-        gap_ms = max(0, state.gap_timeout_ms)
+        gap_s = max(0, state.gap_timeout_ms) / 1000.0
         gs.waiting[ev["seq"]] = ev
-        deadline = time.monotonic() + gap_ms / 1000.0
+        deadline = time.monotonic() + gap_s
         while True:
+            while (state.next_expected_seq < ev["seq"]
+                   and time.monotonic() < deadline):
+                gs.cond.wait(max(0.001, deadline - time.monotonic()))
             missing = state.next_expected_seq
-            # Hole at `missing`: a skipped hole advances without applying.
-            if missing <= state.skipped_up_to:
-                state.next_expected_seq = missing + 1
-                continue
-            if missing in gs.waiting:
-                ready = gs.waiting.pop(missing)
+            if missing == ev["seq"]:
+                # Our turn (the hole was filled or skipped below us).
+                ready = gs.waiting.pop(missing, None)
+                if ready is None:
+                    # Someone else applied it for us.
+                    return state.responses[ev["seq"]]
                 gs.apply(ready)
                 state.next_expected_seq = missing + 1
-                if missing == ev["seq"]:
+                gs.cond.notify_all()
+                return state.responses[ev["seq"]]
+            if missing > ev["seq"]:
+                # Another waiter applied us; our response is stored.
+                if ev["seq"] in state.responses:
                     return state.responses[ev["seq"]]
-                continue
-            if time.monotonic() >= deadline:
-                # Give up on the hole; parked events apply from now on.
-                state.skipped_up_to = max(state.skipped_up_to, missing)
-                state.next_expected_seq = missing + 1
-                continue
-            time.sleep(0.005)
-        # unreachable: the loop returns when this event's turn comes
+                raise stale_seq()
+            # missing < ev['seq'] and the deadline has passed: give up on
+            # the hole, apply every parked event whose turn has come.
+            state.skipped_up_to = max(state.skipped_up_to, missing)
+            state.next_expected_seq = missing + 1
+            gs.cond.notify_all()
+            while state.next_expected_seq <= ev["seq"]:
+                cur = state.next_expected_seq
+                ready = gs.waiting.pop(cur, None)
+                if ready is not None:
+                    gs.apply(ready)
+                state.next_expected_seq = cur + 1
+                if cur == ev["seq"]:
+                    gs.cond.notify_all()
+                    return state.responses[ev["seq"]]
+            gs.cond.notify_all()
+            return state.responses[ev["seq"]]
 
 
 def seq_filled(gs: "_GuardedSession", seq: int) -> bool:
@@ -153,6 +182,9 @@ class _GuardedSession:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self.lock = threading.Lock()
+        # cond shares gs.lock: cond.wait() releases the session lock while
+        # a gap-waiter sleeps, letting the missing event's own submit run.
+        self.cond = threading.Condition(self.lock)
         self.started = False
         self.state: SessionState | None = None
         self.waiting: dict[int, dict] = {}
@@ -168,9 +200,8 @@ class _GuardedSession:
         return response
 
     def apply(self, ev: dict) -> dict:
+        # Type-specific validation already ran in _process (pre-gate).
         from .pipeline import process_event
-        # Type-specific validation needs the configured accounts.
-        validate_event(ev, account_ids=frozenset(self.state.accounts))
         response = process_event(ev, self.state)
         self.highest_applied = max(self.highest_applied, ev["seq"])
         return response

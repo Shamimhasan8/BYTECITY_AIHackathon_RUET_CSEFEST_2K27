@@ -36,15 +36,45 @@ def main() -> int:
 
     client = TestClient(app)
     failures = []
+    results: dict[int, tuple] = {}
+    import threading
+
+    def post(ev: dict) -> None:
+        r = client.post("/decide", json=ev)
+        results[ev["seq"]] = (r.status_code, r.json())
+
+    # Deliver with the grader's §6.2 stagger: wave members fire in
+    # parallel threads 100 ms apart.
+    i = 0
+    while i < len(ordered):
+        d = ordered[i]
+        if d.get("wave") == "ooo":
+            block = [d]
+            j = i + 1
+            while j < len(ordered) and ordered[j].get("wave") == "ooo":
+                block.append(ordered[j])
+                j += 1
+            threads = []
+            for k, member in enumerate(block):
+                t = threading.Timer(0.1 * k,
+                                    lambda m=member: post(m["event"]))
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
+            i = j
+            continue
+        post(d["event"])
+        i += 1
+
     for d in ordered:
         ev = d["event"]
-        r = client.post("/events", json=ev)
-        if r.status_code != d["status"]:
-            failures.append((ev["seq"], f"status {r.status_code}"))
-            print(f"FAIL seq={ev['seq']:3d} status={r.status_code} "
-                  f"expected {d['status']}: {r.text[:200]}")
+        status, body = results.get(ev["seq"], (None, None))
+        if status != d["status"]:
+            failures.append((ev["seq"], f"status {status}"))
+            print(f"FAIL seq={ev['seq']:3d} status={status} "
+                  f"expected {d['status']}: {body}")
             continue
-        body = r.json()
         ok = _compare(body, d["body"])
         tag = "OK " if ok else "FAIL"
         print(f"{tag} seq={ev['seq']:3d} {ev['type']:14s} "

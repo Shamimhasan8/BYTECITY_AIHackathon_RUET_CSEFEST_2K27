@@ -60,18 +60,61 @@ def main() -> int:
     else:
         ordered = order
 
-    for d in ordered:
-        ev = add_ts(d["event"])
+    # Deliver the ooo wave with a 100 ms stagger in parallel threads —
+    # the grader's §6.2 timing — so the later seq parks and the earlier
+    # one fills the hole within the 1500 ms gap timeout.
+    import threading
+
+    results: dict[int, dict] = {}
+
+    def deliver(seq_ev: dict) -> None:
         try:
-            response = coordinator.submit(ev)
+            results[seq_ev["seq"]] = coordinator.submit(seq_ev)
         except Exception as e:  # noqa: BLE001
-            response = {"__error__": f"{type(e).__name__}: {e}"}
+            results[seq_ev["seq"]] = {"__error__":
+                                       f"{type(e).__name__}: {e}"}
+
+    i = 0
+    while i < len(ordered):
+        d = ordered[i]
+        wave_members = [d] + [o for o in ordered[i + 1:]
+                              if o.get("wave") == "ooo"] \
+            if d.get("wave") == "ooo" else [d]
+        wave_members = wave_members[:1] if d.get("wave") != "ooo" \
+            else [x for x in ordered[i:i + len(wave_members)]
+                  if x.get("wave") == "ooo"] or wave_members
+        if d.get("wave") == "ooo":
+            # collect the whole contiguous ooo block
+            block = [d]
+            j = i + 1
+            while j < len(ordered) and ordered[j].get("wave") == "ooo":
+                block.append(ordered[j])
+                j += 1
+            threads = []
+            for k, member in enumerate(block):
+                ev = add_ts(member["event"])
+                t = threading.Timer(
+                    0.1 * k,
+                    lambda e=ev: deliver(e))
+                t.start()
+                threads.append(t)
+            for t in threads:
+                t.join()
+            i = j
+            continue
+        ev = add_ts(d["event"])
+        deliver(ev)
+        i += 1
+
+    for d in ordered:
+        ev = d["event"]
+        response = results.get(ev["seq"], {"__error__": "missing"})
         expected = d["body"]
         ok = _compare(response, expected, d["status"])
         tag = "OK " if ok else "FAIL"
-        print(f"{tag} seq={d['event']['seq']:3d} {d['event']['type']:14s}")
+        print(f"{tag} seq={ev['seq']:3d} {ev['type']:14s}")
         if not ok:
-            failures.append(d["event"]["seq"])
+            failures.append(ev["seq"])
             print("   expected:", json.dumps(expected, sort_keys=True))
             print("   got     :", json.dumps(response, sort_keys=True,
                                              default=str))

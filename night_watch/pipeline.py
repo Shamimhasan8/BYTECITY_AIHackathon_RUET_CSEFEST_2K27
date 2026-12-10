@@ -72,29 +72,36 @@ def _explain(decision: str, matched: list[str], reason: str,
 # ---------------------------------------------------------------------------
 
 def process_session_start(ev: dict) -> tuple[dict, SessionState]:
+    """Returns (response, state). On a compile failure the response is
+    the 422 marker (the route maps it to HTTP 422 with
+    {"error":"COMPILATION_FAILED"}), and the night still exists with its
+    config and accounts but no rules: every later event gets the
+    ruleset's default (Rule Language §1.8)."""
     config = ev["config"]
     state = SessionState(config)
     response: dict
     try:
         state.ruleset = compile_ruleset(config["rules"])
     except CompilationError as e:
-        # §9: answer 422 but keep the session usable for analysis only.
         state.ruleset = CompiledRuleset(
             config["rules"]["version"],
-            {"decision": "APPROVE", "reason": "NONE"}, [])
+            dict(config["rules"]["default"]), [])
         state.compiled_ok = False
-        response = _ack(ev)
-        response["compiled"] = False
-        response["compile_error"] = str(e)
+        response = _compile_failed_response(ev, str(e))
     else:
         state.compiled_ok = True
         response = _ack(ev)
-        response["compiled"] = True
-        response["rules_version"] = state.ruleset.version
     state.responses[ev["seq"]] = response
     state.stored_payloads[ev["seq"]] = _canonical(ev)
     state.history.append(_hist_entry(ev))
     return response, state
+
+
+def _compile_failed_response(ev: dict, message: str) -> dict:
+    """A marker the route translates to HTTP 422. A duplicate of the same
+    event replays the same 422 (§1.8)."""
+    return {"__status__": 422, "error": "COMPILATION_FAILED",
+            "__message__": message, "seq": ev["seq"]}
 
 
 def process_session_end(ev: dict, state: SessionState) -> dict:
@@ -108,13 +115,14 @@ def process_rules_update(ev: dict, state: SessionState) -> dict:
     try:
         ruleset = compile_ruleset(ev["rules"])
     except CompilationError as e:
-        response = {"error": "422 COMPILATION_FAILED", "message": str(e)}
+        # 422; previous ruleset stays in force (§1.8). The event takes its
+        # seq's turn and is stored for idempotent replay.
+        response = _compile_failed_response(ev, str(e))
         state.responses[ev["seq"]] = response
         state.stored_payloads[ev["seq"]] = _canonical(ev)
         return response
     state.ruleset = ruleset
     response = _ack(ev)
-    response["rules_version"] = ruleset.version
     _record(state, ev, response)
     return response
 

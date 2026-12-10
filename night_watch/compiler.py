@@ -289,6 +289,20 @@ def _try_isnew(text: str) -> dict | None:
     return None
 
 
+# --- confirmed fraudster (whole-leaf idiom, before the eq-path) -------------
+_FRAUDSTER = re.compile(
+    r"(?:the\s+)?(?:payee|counterparty|payee account)\s+(?:is|was|has been)\s+"
+    r"(?:confirmed\s+as\s+|known\s+as\s+|flagged\s+as\s+)?(?:a\s+)?"
+    r"fraudster\b", re.IGNORECASE)
+
+
+def _try_fraudster(text: str) -> dict | None:
+    if _FRAUDSTER.fullmatch(text):
+        return {"fact": "counterparty.confirmed_fraud", "op": "eq",
+                "value": True}
+    return None
+
+
 # --- enum verb phrases: "the transfer was sent by RTGS" ---------------------
 _ENUM_VALUE_WORDS = {
     "NPSB": "NPSB", "BEFTN": "BEFTN", "RTGS": "RTGS", "INTERNAL":
@@ -527,6 +541,8 @@ class Compiler:
         # Strip trailing connective sentences first: "Then decline it ..."
         # and "Once that matches, ..." — the leading connective would
         # otherwise glue onto the condition residue.
+        text = re.sub(r"[.,]?\s*then\s+(?=decline|hold|approve)",
+                      " ", text, flags=re.IGNORECASE)
         text = re.sub(r"[.;]\s*Then\s+(?=decline|hold|approve)",
                       ". ", text, flags=re.IGNORECASE)
         text = re.sub(r"[.;]\s*Once that matches,?\s+",
@@ -690,6 +706,9 @@ class Compiler:
         leaf = _try_isnew(text)
         if leaf is not None:
             return leaf
+        leaf = _try_fraudster(text)
+        if leaf is not None:
+            return leaf
         leaf = _try_enum_leaf(text)
         if leaf is not None:
             return leaf
@@ -815,6 +834,9 @@ class Compiler:
             band = f"{m.group(1)}+"
             if band in ("60+",):
                 return "60+"
+        # Age bands said directly: "60+", "18-25", "26-35" ...
+        if re.fullmatch(r"\d{2}\+|\d{2}-\d{2}", text):
+            return text
         raise CompilationError(f"unrecognised value: {text!r}")
 
     def _value_list(self, text: str) -> list[Any]:

@@ -38,7 +38,13 @@ async def _handle_event(request: Request) -> JSONResponse:
         response = coordinator.submit(ev)
     except ApiError as e:
         return _error(e)
-    return JSONResponse(response, status_code=200)
+    # 422 marker from a failed SESSION_START/RULES_UPDATE compilation.
+    status = 200
+    body = response
+    if isinstance(response, dict) and response.get("__status__") == 422:
+        status = 422
+        body = {"error": response.get("error")}
+    return JSONResponse(body, status_code=status)
 
 
 @app.post("/decide")
